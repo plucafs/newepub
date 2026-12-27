@@ -30,8 +30,11 @@ use blitz_traits::time::Timestamp;
 use keyboard_types::{Key, Modifiers, NamedKey};
 use percent_encoding::percent_decode_str;
 use url::Url;
+use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::window::WindowAttributes;
+use winit::event::{ButtonSource, ElementState, MouseButton, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::window::{WindowAttributes, WindowId};
 
 use crate::positions::PositionStore;
 use crate::reader::Session;
@@ -53,6 +56,7 @@ pub fn run(session: Session) -> Result<()> {
     let event_loop = create_default_event_loop();
     let (proxy, receiver) = BlitzShellProxy::new(event_loop.create_proxy());
     let mut application = BlitzApplication::new(proxy.clone(), receiver);
+    let history_requests = Arc::new(Mutex::new(Vec::<isize>::new()));
 
     let pending_navigation = Arc::new(Mutex::new(Vec::<Url>::new()));
     let navigation_provider = Arc::new(ReaderNavigationProvider {
@@ -79,6 +83,7 @@ pub fn run(session: Session) -> Result<()> {
         session.position_key().to_string(),
         chapter_urls,
         pending_navigation,
+        Arc::clone(&history_requests),
     );
 
     let renderer = VelloWindowRenderer::new();
@@ -89,9 +94,66 @@ pub fn run(session: Session) -> Result<()> {
     let window = WindowConfig::with_attributes(Box::new(document), renderer, attributes);
     application.add_window(window);
 
+    let application = ReaderApplication {
+        inner: application,
+        history_requests,
+    };
     event_loop
         .run_app(Box::new(application))
         .map_err(|error| anyhow!("running the reader window: {error}"))
+}
+
+/// Wraps Blitz's application so we can intercept mouse Back/Forward buttons
+/// before Blitz's shell collapses them into the auxiliary (middle) button.
+struct ReaderApplication {
+    inner: BlitzApplication<VelloWindowRenderer>,
+    history_requests: Arc<Mutex<Vec<isize>>>,
+}
+
+impl ApplicationHandler for ReaderApplication {
+    fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
+        self.inner.can_create_surfaces(event_loop);
+    }
+
+    fn destroy_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
+        self.inner.destroy_surfaces(event_loop);
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if let WindowEvent::PointerButton {
+            state,
+            button: ButtonSource::Mouse(button),
+            ..
+        } = &event
+            && matches!(button, MouseButton::Back | MouseButton::Forward)
+        {
+            if *state == ElementState::Pressed {
+                let delta = if *button == MouseButton::Back { -1 } else { 1 };
+                self.history_requests
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(delta);
+                if let Some(view) = self.inner.windows.get_mut(&window_id) {
+                    view.request_redraw();
+                }
+            }
+            return;
+        }
+        self.inner.window_event(event_loop, window_id, event);
+    }
+
+    fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
+        self.inner.proxy_wake_up(event_loop);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
+        self.inner.about_to_wait(event_loop);
+    }
 }
 
 struct ReaderDocument {
@@ -107,6 +169,7 @@ struct ReaderDocument {
     restore_scroll_y: Option<f64>,
     chapter_urls: Vec<Url>,
     pending_navigation: Arc<Mutex<Vec<Url>>>,
+    history_requests: Arc<Mutex<Vec<isize>>>,
     history: Vec<ReadingPosition>,
     history_index: usize,
 }
@@ -140,6 +203,7 @@ impl ReaderDocument {
         position_key: String,
         chapter_urls: Vec<Url>,
         pending_navigation: Arc<Mutex<Vec<Url>>>,
+        history_requests: Arc<Mutex<Vec<isize>>>,
     ) -> Self {
         let thumb_id = inner.get_element_by_id("newepub-scrollbar-thumb");
         let indicator_id = inner.get_element_by_id("newepub-autoscroll-indicator");
@@ -158,6 +222,7 @@ impl ReaderDocument {
             restore_scroll_y,
             chapter_urls,
             pending_navigation,
+            history_requests,
             history: Vec::new(),
             history_index: 0,
         }
@@ -250,6 +315,7 @@ impl ReaderDocument {
         if self.history.is_empty() {
             return false;
         }
+        self.stop_autoscroll();
         let target_index = if delta < 0 {
             self.history_index.checked_sub(delta.unsigned_abs())
         } else {
@@ -604,6 +670,16 @@ impl Document for ReaderDocument {
     }
 
     fn resolve_and_settle(&mut self, now: Timestamp, waker: Option<&Waker>) {
+        let history_requests = {
+            let mut queue = self
+                .history_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *queue)
+        };
+        for delta in history_requests {
+            self.travel_history(delta);
+        }
         self.apply_autoscroll();
 
         let mut has_pending_events = {
