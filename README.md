@@ -1,12 +1,14 @@
 # Newepub
 
-A native Linux EPUB reader built around [Servo](https://servo.org): fast opening, faithful HTML/CSS rendering, and Firefox-style find across a whole book in one continuous page.
+A native Linux EPUB reader built on [Blitz](https://github.com/DioxusLabs/blitz): fast opening, faithful HTML/CSS rendering, and whole-book find across one continuous reading page. It uses Blitz directly with Vello and winit—no GTK, Qt, or WebKit dependency.
+
+The previous Servo-based implementation is preserved separately on the `servo-single-page` branch.
 
 ```sh
 cargo run -- samples/lantern.epub
 ```
 
-The first build compiles Servo and takes several minutes. A release build is faster at runtime:
+The first build compiles Blitz/Stylo and takes a few minutes. A release build is faster at runtime:
 
 ```sh
 cargo run --release -- samples/lantern.epub
@@ -14,13 +16,13 @@ cargo run --release -- samples/lantern.epub
 
 ## Install and desktop integration
 
-Newepub can be packaged as an AppImage with `cargo appimage` and registered as the default EPUB handler:
+Newepub can be packaged as an AppImage and registered as the default EPUB handler:
 
 ```sh
 ./scripts/install.sh
 ```
 
-The script builds the AppImage, installs it under `~/.local/bin/newepub.AppImage`, installs the `.desktop` entry and icon, refreshes the desktop database, and registers `application/epub+zip` with `xdg-mime`. This also makes Newepub appear in file managers' **Open With** menus.
+The script builds the AppImage, installs it under `~/.local/bin/newepub.AppImage`, installs the `.desktop` entry and icon, refreshes desktop caches, and registers `application/epub+zip` with `xdg-mime`. This also makes Newepub appear in file managers' **Open With** menus.
 
 Prerequisites are `cargo-appimage` and `appimagetool`:
 
@@ -40,28 +42,24 @@ Use `./scripts/install.sh --appimage path/to/newepub.AppImage` to install an exi
 
 ## What it does
 
-- Opens an EPUB passed on the command line, parses its container/package/spine, and merges every reading-order chapter into **one continuous reading page**.
-- Renders the book with the original XHTML, CSS, fonts, images, and SVG through Servo. Chapter content is not paginated into separate pages or frames.
-- Clicking **Ctrl+F** opens a Firefox-style find bar that searches the **entire book**:
-  - search as you type, with `N of M` results across all chapters;
-  - Enter moves to the next match; Shift+Enter moves to the previous match;
-  - all matches are highlighted, with the current match distinct;
-  - match-case and whole-word toggles;
-  - wraps around at the end and scrolls to the active match;
-  - Esc closes the bar and removes every highlight.
-- Toolbar previous/next buttons jump between chapters inside the same page; the chapter indicator follows your scroll position.
-- Cross-chapter links, footnote links, and fragment links move within the merged book. External links do not leave the reader.
-- **File → Open** (`Ctrl+O`) opens the native file picker filtered to EPUB files and validates the `.epub` extension.
-- Closes cleanly when the window is closed.
+- Opens an EPUB passed on the command line, or shows a welcome screen with the most recent books. Opening a book shows a loading window immediately and builds the book in the background; recent books can be opened in the same window, and recent lists stay synchronized across open windows.
+- Merges every linear reading-order chapter into **one continuous reading page** while preserving XHTML, CSS, fonts, images, and SVG.
+- Provides Firefox-style whole-book find (`Ctrl+F`): live search, match count, previous/next, match case, whole word, cancel, recent searches, colored highlights, and a scrollable/per-book search history.
+- Menus include **File** (open, recent books with two-step deletion), **Edit** (find), and **View** (fullscreen, line length, dark mode, zoom).
+- Supports zoom via menu, `Ctrl +/-`, `Ctrl+0`, `Ctrl`+wheel, and pinch; the zoom level is persisted globally for all books.
+- Supports reading history (back/forward buttons and `Alt+Left`/`Alt+Right`), and saves/restores each book's scroll position.
+- Handles in-book links, TOC jumps, footnote/endnote popovers, and citation links without hiding the target under the menu bar. HTTP/HTTPS links open in the default browser.
+- Provides left-button-only text selection with drag, double-click word, triple-click paragraph, quadruple-click chapter, `Shift+click`, `Ctrl+A`, `Ctrl+C`, and a copy/find context menu.
+- Supports middle-click autoscroll, touch tap zones, a distraction-free/fullscreen mode, dark mode, and a persisted per-book reading line length (default 66 characters).
 
 ## Scope and current limitations
 
-- Bookmarks, fullscreen, reading-position persistence, a file picker, and a library view are not implemented.
 - DRM-encrypted books are not supported.
-- IME composition is not wired up yet, so composed text entry (for example CJK input) is limited.
 - Only `linear="yes"` spine items are part of the reading order.
-- Merging chapters into one page means global `body` rules apply to the whole book. A chapter's `body` class/style/dir/lang are copied onto its chapter section, so class rules such as `.dark` work, but selectors written specifically as `body.dark h1` will not match that section. Rewriting all CSS selectors would risk changing the book's styling more than it preserves.
-- Servo 0.9's `Range.getClientRects()` returns whole text-node boxes for partial text ranges, so highlights wrap matches in layout-neutral custom inline elements rather than using selection overlay rectangles. The wrappers are removed and text nodes normalized when the search changes or closes.
+- Merging chapters into one page means global `body` rules apply to the whole book. A chapter's `body` class/style/dir/lang are copied onto its chapter section, so class rules such as `.dark` work, but selectors written specifically as `body.dark h1` will not match that section.
+- IME composition is not fully wired up yet.
+- Blitz does not execute page JavaScript; reader interactions are implemented by the Rust host, and EPUB scripts are stripped.
+- A local vendored `blitz-paint` patch adds dark-mode-aware selection highlight colors.
 
 ## Safety model
 
@@ -69,22 +67,38 @@ EPUB files are untrusted input. On opening a book, Newepub:
 
 1. Extracts the archive into a unique temporary directory without allowing path traversal.
 2. Removes `<script>`, `<iframe>`, frames, applets, meta-refresh, inline event handlers, and `javascript:`/`vbscript:` attribute values from every chapter.
-3. Makes resource URLs absolute while merging the chapters, so stylesheets, fonts, images, and other assets still resolve after moving content into one page.
-4. Adds a Content-Security-Policy that permits only local stylesheets/images/fonts and the reader's own inline script. Network fetches, frames, objects, and form submissions are blocked.
+3. Makes resource URLs absolute while merging chapters, so stylesheets, fonts, images, and other assets still resolve after moving content into one page.
+4. Adds a Content-Security-Policy limiting the page to local/data resources.
+5. Loads page resources only through a local-only `NetProvider` (`file:` and `data:`); network fetches, forms, and other schemes are rejected.
 
-No script from the EPUB runs. The only script in the book page is Newepub's own reader script; it draws the toolbar and find bar in a shadow root, highlights search matches, and routes links. The temporary directory is removed when the app exits.
+No script from the EPUB—or generated by Newepub—runs in the page. The temporary directory is removed when the app exits.
 
 ## Layout
 
 ```text
 src/
-  main.rs          CLI entry point and process exit
-  app/             winit window, Servo event dispatch, keyboard/mouse translation
-  renderer/        Servo embedding (one window, one WebView, no framework)
-  reader/          Reading session, generated page, reader script inclusion
+  main.rs          CLI entry point and loading/launch flow
+  app/             Application entry wrapper
+  reader/          EPUB session, welcome page, generated reading page
   epub/            ZIP extraction, package/spine parsing, single-page merging
-ui/
-  reader.js        Toolbar, chapter navigation, whole-book find, highlights, links
+  positions.rs     Per-book scroll position storage
+  settings.rs      Global preferences and recent books/searches
+  renderer/
+    mod.rs         Blitz host, window/event integration, loading, zoom, history
+    menu.rs        Menu bar state and actions
+    search.rs      Whole-book find and highlight management
+    notes.rs       Footnote/endnote popovers
+    selection.rs   Selection context menu (copy/find)
+    text_selection.rs  Drag and multi-click text selection
+    recent.rs      Shared recent-book row UI
+    welcome.rs     Welcome-screen recent list
+    line_size.rs   Reading line-length dialog
+    loading.rs     Static loading/error pages
+vendor/
+  blitz-paint/     Local patch for themed selection highlight colors
+scripts/
+  install.sh       AppImage build/install/uninstall and desktop integration
+  build-appimage.sh
 samples/
   lantern.epub     Small three-chapter sample book for manual testing
 ```
@@ -96,9 +110,9 @@ The Rust host extracts the EPUB and generates one `reader.html`:
 - all chapter `<link>` stylesheets and `<style>` blocks are merged into the page head (shared stylesheet links are deduplicated);
 - each chapter body becomes a `<section data-newepub-chapter="N">` in reading order, carrying the original body's class/style/dir/lang hooks;
 - relative resources become absolute `file://` URLs;
-- the book title, chapter list, and the reader script are embedded at the end of the page.
+- the book title, chapters, and host UI markup are embedded in one page with no scripts.
 
-The reader script then runs directly in that page. There is no iframe and no message bridge, so find operates on the same DOM the reader sees and covers the whole book. Highlights are wrapped matches with inline `!important` styles, and wrapping is constrained within each block container so it cannot disturb page layout across paragraphs.
+Blitz lays out and paints that page in one native window; the Rust host owns all interaction: menus, find, selection, footnotes, history, zoom, settings, and external-link handling.
 
 ## Development
 
@@ -108,12 +122,4 @@ cargo test
 cargo clippy --all-targets
 ```
 
-A small in-window self-test exercises the real Servo page end to end: Ctrl+F, live input, Enter / Shift+Enter advancement, highlight wrappers, cross-chapter search and scrolling, zero results, and Escape cleanup. It prints a JSON report and exits:
-
-```sh
-NEWEPUB_SELFTEST=1 cargo run -- samples/lantern.epub
-```
-
-It requires a working window backend but needs no mouse or screenshot tooling.
-
-Servo embedding uses `servo = 0.9.0` with `winit = 0.30`. On Linux the application needs the usual window-system/GL libraries used by winit and Servo; it does not use GTK, Qt, or WebKit.
+Tests cover EPUB parsing/merging, settings persistence, search, menus, notes, recent books, welcome state, text selection ranges/shortcuts, and zoom restore. No screenshots or desktop automation are required.

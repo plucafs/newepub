@@ -57,7 +57,7 @@ auto_link_exclude_list = [
 blitz-paint = { path = "vendor/blitz-paint" }
 
 [profile.dev]
-# Servo and its dependencies are very slow without optimisation; optimise them
+# Blitz and Stylo are very slow without optimisation; optimise dependencies
 # while keeping our own crate quick to rebuild.
 opt-level = 1
 
