@@ -1,14 +1,16 @@
 //! EPUB archive handling: extraction, package parsing, and preparation of a
 //! single, continuous reading page.
 //!
-//! Nothing in this module knows about Servo, windows, or the reader UI. It turns
+//! Nothing in this module knows about the renderer, windows, or the reader UI. It turns
 //! an EPUB file into extracted book assets plus one generated HTML page that
 //! contains every spine document in reading order.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -32,12 +34,20 @@ pub struct Chapter {
 pub struct Book {
     pub title: String,
     pub chapters: Vec<Chapter>,
+    cover: CoverInfo,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CoverInfo {
+    image: Option<PathBuf>,
+    page: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
 struct ManifestItem {
     href: String,
     media_type: String,
+    properties: String,
 }
 
 #[derive(Debug)]
@@ -45,6 +55,12 @@ struct PreparedChapter {
     head: String,
     body_open: String,
     body: String,
+}
+
+struct CoverContext {
+    image_url: Option<Url>,
+    fallback_first_image: bool,
+    marked: Rc<Cell<bool>>,
 }
 
 /// Extract `epub_path` into `book_dir` and parse its package document.
@@ -143,9 +159,77 @@ fn parse_package(book_dir: &Path, package_rel: &Path) -> Result<Book> {
             ManifestItem {
                 href: href.to_string(),
                 media_type: item.attribute("media-type").unwrap_or("").to_string(),
+                properties: item.attribute("properties").unwrap_or("").to_string(),
             },
         );
     }
+
+    let mut cover_id = manifest
+        .iter()
+        .find(|(_, item)| {
+            item.properties
+                .split_whitespace()
+                .any(|property| property.eq_ignore_ascii_case("cover-image"))
+        })
+        .map(|(id, _)| id.clone());
+    if cover_id.is_none() {
+        cover_id = root
+            .descendants()
+            .find(|node| {
+                node.is_element()
+                    && node.tag_name().name() == "meta"
+                    && node
+                        .attribute("name")
+                        .is_some_and(|name| name.eq_ignore_ascii_case("cover"))
+            })
+            .and_then(|node| node.attribute("content"))
+            .map(str::to_string)
+            .filter(|id| manifest.contains_key(id));
+    }
+    let cover_image = cover_id
+        .as_deref()
+        .and_then(|id| manifest.get(id))
+        .map(|item| {
+            normalize_archive_path(
+                package_rel.parent().unwrap_or(Path::new("")),
+                &decode_url_path(&item.href),
+            )
+        });
+    let cover_page = root
+        .descendants()
+        .find(|node| {
+            node.is_element()
+                && node.tag_name().name() == "reference"
+                && node
+                    .attribute("type")
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("cover"))
+        })
+        .and_then(|node| node.attribute("href"))
+        .map(|href| {
+            normalize_archive_path(
+                package_rel.parent().unwrap_or(Path::new("")),
+                &decode_url_path(href),
+            )
+        });
+    let cover_page = cover_page.filter(|path| !is_image_path(path));
+    let cover_image = cover_image.or_else(|| {
+        root.descendants()
+            .find(|node| {
+                node.is_element()
+                    && node.tag_name().name() == "reference"
+                    && node
+                        .attribute("type")
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("cover"))
+            })
+            .and_then(|node| node.attribute("href"))
+            .map(|href| {
+                normalize_archive_path(
+                    package_rel.parent().unwrap_or(Path::new("")),
+                    &decode_url_path(href),
+                )
+            })
+            .filter(|path| is_image_path(path))
+    });
 
     let mut chapters = Vec::new();
     for itemref in root
@@ -183,7 +267,24 @@ fn parse_package(book_dir: &Path, package_rel: &Path) -> Result<Book> {
         bail!("the EPUB reading order contains no readable XHTML chapters");
     }
 
-    Ok(Book { title, chapters })
+    Ok(Book {
+        title,
+        chapters,
+        cover: CoverInfo {
+            image: cover_image,
+            page: cover_page,
+        },
+    })
+}
+
+fn is_image_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "svg" | "avif")
+    )
 }
 
 fn is_xhtml(media_type: &str, path: &Path) -> bool {
@@ -773,15 +874,46 @@ html[data-newepub-chrome-hidden="true"] #newepub-menubar {
   margin: 4px 8px;
   background: rgba(0, 0, 0, 0.16);
 }
-img[data-newepub-cover="true"] {
+body[data-newepub-book="true"] section[data-newepub-cover-chapter="true"] {
+  position: static !important;
+  inset: auto !important;
+  float: none !important;
+  height: auto !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  transform: none !important;
+  overflow: visible !important;
+}
+body[data-newepub-book="true"] section[data-newepub-cover-chapter="true"] div,
+body[data-newepub-book="true"] section[data-newepub-cover-chapter="true"] p,
+body[data-newepub-book="true"] section[data-newepub-cover-chapter="true"] figure,
+body[data-newepub-book="true"] section[data-newepub-cover-chapter="true"] a {
+  position: static !important;
+  inset: auto !important;
+  float: none !important;
+  height: auto !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  transform: none !important;
+}
+body[data-newepub-book="true"] section[data-newepub-chapter]
+  img[data-newepub-cover="true"] {
   display: block !important;
+  position: static !important;
+  top: auto !important;
+  right: auto !important;
+  bottom: auto !important;
+  left: auto !important;
+  inset: auto !important;
+  float: none !important;
+  transform: none !important;
+  z-index: auto !important;
   box-sizing: border-box !important;
   width: 420px !important;
   max-width: 100% !important;
   height: auto !important;
   max-height: none !important;
-  margin-left: auto !important;
-  margin-right: auto !important;
+  margin: 0 auto 24px !important;
 }
 html.newepub-dark,
 html.newepub-dark body[data-newepub-book="true"] {
@@ -971,7 +1103,13 @@ pub fn write_single_page(book_dir: &Path, book: &Book) -> Result<PathBuf> {
     let mut merged_head = String::new();
     let mut merged_body = String::new();
     let mut seen_stylesheets = HashSet::new();
-    let mut cover_marked = false;
+    let cover_marked = Rc::new(Cell::new(false));
+    let cover_image_url = book
+        .cover
+        .image
+        .as_ref()
+        .and_then(|path| Url::from_file_path(book_dir.join(path)).ok());
+    let has_cover_metadata = book.cover.image.is_some() || book.cover.page.is_some();
 
     for (index, chapter) in book.chapters.iter().enumerate() {
         let source_abs = book_dir.join(&chapter.source_path);
@@ -984,13 +1122,26 @@ pub fn write_single_page(book_dir: &Path, book: &Book) -> Result<PathBuf> {
                 source_abs.display()
             )
         })?;
-        let prepared = prepare_chapter_html(&source, &base_url, Some(&mut cover_marked))
+        let is_cover_page = book.cover.page.as_deref() == Some(chapter.source_path.as_path());
+        let was_marked = cover_marked.get();
+        let cover = CoverContext {
+            image_url: cover_image_url.clone(),
+            fallback_first_image: !has_cover_metadata,
+            marked: Rc::clone(&cover_marked),
+        };
+        let prepared = prepare_chapter_html(&source, &base_url, Some(cover))
             .with_context(|| format!("preparing chapter {}", chapter.source_path.display()))?;
+        let is_cover_chapter =
+            is_cover_page || (has_cover_metadata && !was_marked && cover_marked.get());
 
         merged_head.push_str(&filter_head(&prepared.head, &mut seen_stylesheets));
         merged_head.push('\n');
 
-        merged_body.push_str(&chapter_section_open(index, &prepared.body_open));
+        merged_body.push_str(&chapter_section_open(
+            index,
+            &prepared.body_open,
+            is_cover_chapter,
+        ));
         merged_body.push_str(&prepared.body);
         merged_body.push_str("\n</section>\n");
     }
@@ -1100,7 +1251,7 @@ fn attr_value(tag: &str, name: &str) -> Option<String> {
         .map(|value| value.as_str().to_string())
 }
 
-fn chapter_section_open(index: usize, body_open: &str) -> String {
+fn chapter_section_open(index: usize, body_open: &str, is_cover_chapter: bool) -> String {
     let mut class = String::from("np-chapter");
     if let Some(extra) = attr_value(body_open, "class") {
         let extra = extra.trim();
@@ -1113,6 +1264,9 @@ fn chapter_section_open(index: usize, body_open: &str) -> String {
         r#" id="newepub-chapter-{index}" class="{}" data-newepub-chapter="{}""#,
         class, index
     );
+    if is_cover_chapter {
+        attributes.push_str(r#" data-newepub-cover-chapter="true""#);
+    }
     // Carry over body-level presentation hooks. Class-based rules still apply
     // to the section; `body.class` selectors cannot be rewritten without a full
     // CSS scoper and are intentionally left to the book's global body rules.
@@ -1129,7 +1283,7 @@ fn chapter_section_open(index: usize, body_open: &str) -> String {
 fn prepare_chapter_html(
     source: &str,
     base_url: &Url,
-    mut cover_marked: Option<&mut bool>,
+    mut cover: Option<CoverContext>,
 ) -> Result<PreparedChapter> {
     let base = base_url.clone();
     let rewritten = rewrite_str(
@@ -1144,11 +1298,19 @@ fn prepare_chapter_html(
             ))
             .append_element_content_handler(element!("*", move |el| {
                 if el.tag_name().eq_ignore_ascii_case("img")
-                    && let Some(marked) = cover_marked.as_deref_mut()
-                    && !*marked
+                    && let Some(cover) = cover.as_mut()
+                    && !cover.marked.get()
                 {
-                    *marked = true;
-                    let _ = el.set_attribute("data-newepub-cover", "true");
+                    let image_matches = cover.image_url.as_ref().is_some_and(|expected| {
+                        el.get_attribute("src")
+                            .and_then(|src| resolve_reference(&src, &base))
+                            .and_then(|absolute| Url::parse(&absolute).ok())
+                            .is_some_and(|url| &url == expected)
+                    });
+                    if image_matches || cover.fallback_first_image {
+                        cover.marked.set(true);
+                        let _ = el.set_attribute("data-newepub-cover", "true");
+                    }
                 }
 
                 let attributes: Vec<(String, String)> = el
@@ -1592,6 +1754,7 @@ mod tests {
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Test &amp; Book</dc:title></metadata>
   <manifest>
     <item id="css" href="Styles/book.css" media-type="text/css"/>
+    <item id="cover" href="images/second.png" media-type="image/png" properties="cover-image"/>
     <item id="one" href="Text/one.xhtml" media-type="application/xhtml+xml"/>
     <item id="two" href="Text/two.xhtml" media-type="application/xhtml+xml"/>
     <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
@@ -1720,7 +1883,13 @@ mod tests {
         assert!(!page.contains("border-radius"));
         let body = page.split("<body").nth(1).unwrap();
         assert_eq!(body.matches("data-newepub-cover=\"true\"").count(), 1);
+        assert_eq!(
+            body.matches("data-newepub-cover-chapter=\"true\"").count(),
+            1
+        );
         assert!(page.contains("width: 420px !important"));
+        assert!(page.contains("position: static !important"));
+        assert!(page.contains("margin: 0 auto 24px !important"));
         assert!(page.contains("html.newepub-dark"));
         assert_eq!(
             page.matches("href=\"file://").count(),

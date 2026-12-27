@@ -1,30 +1,30 @@
 # Newepub
 
-A native Linux EPUB reader built on [Blitz](https://github.com/DioxusLabs/blitz): fast opening, faithful HTML/CSS rendering, and whole-book find across one continuous reading page. It uses Blitz directly with Vello and winit—no GTK, Qt, or WebKit dependency.
-
-The previous Servo-based implementation is preserved separately on the `servo-single-page` branch.
+Newepub is a Linux EPUB reader built on [Blitz](https://github.com/DioxusLabs/blitz), Vello, and winit. It renders a book as one continuous scrolling page, with the reader controls implemented in Rust around Blitz's static document.
 
 ```sh
 cargo run -- samples/lantern.epub
 ```
 
-The first build compiles Blitz/Stylo and takes a few minutes. A release build is faster at runtime:
+The first build compiles Blitz and Stylo and takes a few minutes. A release build runs faster:
 
 ```sh
 cargo run --release -- samples/lantern.epub
 ```
 
+Without a file argument, Newepub opens a welcome screen with recent books and an Open button.
+
 ## Install and desktop integration
 
-Newepub can be packaged as an AppImage and registered as the default EPUB handler:
+Install the AppImage and register Newepub as the default EPUB reader:
 
 ```sh
 ./scripts/install.sh
 ```
 
-The script builds the AppImage, installs it under `~/.local/bin/newepub.AppImage`, installs the `.desktop` entry and icon, refreshes desktop caches, and registers `application/epub+zip` with `xdg-mime`. This also makes Newepub appear in file managers' **Open With** menus.
+This builds the AppImage, places it at `~/.local/bin/newepub.AppImage`, installs the desktop entry and icon, refreshes the desktop database, and registers `application/epub+zip` through `xdg-mime`. Newepub then appears in file managers' Open With menus and handles `.epub` files by default.
 
-Prerequisites are `cargo-appimage` and `appimagetool`:
+The build needs `cargo-appimage` and `appimagetool`. To install the Rust helper:
 
 ```sh
 cargo install cargo-appimage
@@ -36,83 +36,89 @@ To build the AppImage without installing it:
 ./scripts/build-appimage.sh
 ```
 
-This runs `cargo appimage`, then repackages the AppDir with an `AppRun` that preserves the host's `XDG_DATA_DIRS` and bundled library path.
+This runs `cargo appimage`, then repackages the AppDir with an `AppRun` that preserves `XDG_DATA_DIRS` and the bundled library path.
 
-Use `./scripts/install.sh --appimage path/to/newepub.AppImage` to install an existing build, `--prefix DIR` for another install prefix, or `--uninstall` to remove the integration.
+`./scripts/install.sh --appimage path/to/newepub.AppImage` installs an existing build. Use `--prefix DIR` for another install prefix or `--uninstall` to remove the integration.
 
-## What it does
+## Features
 
-- Opens an EPUB passed on the command line, or shows a welcome screen with the most recent books. Opening a book shows a loading window immediately and builds the book in the background; recent books can be opened in the same window, and recent lists stay synchronized across open windows.
-- Merges every linear reading-order chapter into **one continuous reading page** while preserving XHTML, CSS, fonts, images, and SVG.
-- Provides Firefox-style whole-book find (`Ctrl+F`): live search, match count, previous/next, match case, whole word, cancel, recent searches, colored highlights, and a scrollable/per-book search history.
-- Menus include **File** (open, recent books with two-step deletion), **Edit** (find), and **View** (fullscreen, line length, dark mode, zoom).
-- Supports zoom via menu, `Ctrl +/-`, `Ctrl+0`, `Ctrl`+wheel, and pinch; the zoom level is persisted globally for all books.
-- Supports reading history (back/forward buttons and `Alt+Left`/`Alt+Right`), and saves/restores each book's scroll position.
-- Handles in-book links, TOC jumps, footnote/endnote popovers, and citation links without hiding the target under the menu bar. HTTP/HTTPS links open in the default browser.
-- Provides left-button-only text selection with drag, double-click word, triple-click paragraph, quadruple-click chapter, `Shift+click`, `Ctrl+A`, `Ctrl+C`, and a copy/find context menu.
-- Supports middle-click autoscroll, touch tap zones, a distraction-free/fullscreen mode, dark mode, and a persisted per-book reading line length (default 66 characters).
+- Opens an EPUB from the command line, or shows the welcome screen with recent books. Opening a file shows a loading window while the book is prepared in the background. Recent books open in the same window, and recent lists stay in sync across open windows.
+- Merges the linear spine into one scrolling page and keeps the book's XHTML, CSS, fonts, images, and SVG. The first cover image gets a fixed width and keeps its aspect ratio.
+- Whole-book find with `Ctrl+F`: search as you type, match counts, previous and next controls, match case, whole word, cancel, recent searches, and search history.
+- Menus for File, Edit, and View. File has Open and Recent. Edit has Find. View has Fullscreen, Line size, Dark mode, and zoom controls.
+- Zoom from the menu, `Ctrl++`, `Ctrl+-`, `Ctrl+0`, `Ctrl` plus the mouse wheel, or pinch gestures. The zoom level is saved globally.
+- Dark mode from the View menu or `Ctrl+Shift+D`, saved globally.
+- Reading history with Back and Forward buttons and `Alt+Left` / `Alt+Right`. Each book's scroll position is saved and restored.
+- Line-length setting under View, saved globally and set to 66 characters by default.
+- In-book links, table-of-contents jumps, footnotes, endnotes, and citation links. Fragment targets are scrolled below the menu bar. HTTP and HTTPS links open in the default browser.
+- Text selection with the left button: drag, double-click for a word, triple-click for a paragraph, quadruple-click for a chapter, `Shift+click`, `Ctrl+A`, and `Ctrl+C`. The context menu can copy text or search for it.
+- Middle-button autoscroll, touch tap navigation, fullscreen, and distraction-free mode.
 
-## Scope and current limitations
+## Limitations
 
 - DRM-encrypted books are not supported.
-- Only `linear="yes"` spine items are part of the reading order.
-- Merging chapters into one page means global `body` rules apply to the whole book. A chapter's `body` class/style/dir/lang are copied onto its chapter section, so class rules such as `.dark` work, but selectors written specifically as `body.dark h1` will not match that section.
-- IME composition is not fully wired up yet.
-- Blitz does not execute page JavaScript; reader interactions are implemented by the Rust host, and EPUB scripts are stripped.
-- A local vendored `blitz-paint` patch adds dark-mode-aware selection highlight colors.
+- Only spine items with `linear="yes"` are part of the reading order.
+- Merging chapters into one page means global `body` rules apply to the whole book. A chapter's `body` class, style, dir, and lang attributes are copied onto its section, so class rules such as `.dark` work. Selectors written specifically as `body.dark h1` will not match that section.
+- IME composition is not fully wired up.
+- Blitz does not execute page JavaScript. Reader interactions are handled by the Rust host, and EPUB scripts are removed.
+- The vendored `blitz-paint` crate patches selection highlight colors for dark mode.
 
 ## Safety model
 
-EPUB files are untrusted input. On opening a book, Newepub:
+EPUB files are treated as untrusted input. On opening a book, Newepub:
 
-1. Extracts the archive into a unique temporary directory without allowing path traversal.
-2. Removes `<script>`, `<iframe>`, frames, applets, meta-refresh, inline event handlers, and `javascript:`/`vbscript:` attribute values from every chapter.
-3. Makes resource URLs absolute while merging chapters, so stylesheets, fonts, images, and other assets still resolve after moving content into one page.
-4. Adds a Content-Security-Policy limiting the page to local/data resources.
-5. Loads page resources only through a local-only `NetProvider` (`file:` and `data:`); network fetches, forms, and other schemes are rejected.
+1. Extracts the archive into a unique temporary directory and rejects paths that would escape it.
+2. Removes `<script>`, `<iframe>`, frames, applets, meta-refresh, inline event handlers, and `javascript:` or `vbscript:` attribute values from every chapter.
+3. Rewrites resource URLs to absolute paths while merging chapters, so stylesheets, fonts, images, and other assets still resolve after the move.
+4. Adds a Content-Security-Policy that allows local and `data:` resources only.
+5. Serves page resources through a local-only `NetProvider` that accepts `file:` and `data:` URLs. Network requests, forms, and other schemes are rejected.
 
-No script from the EPUB—or generated by Newepub—runs in the page. The temporary directory is removed when the app exits.
+No EPUB script runs in the page. The temporary directory is removed when the app exits.
 
 ## Layout
 
 ```text
 src/
-  main.rs          CLI entry point and loading/launch flow
-  app/             Application entry wrapper
-  reader/          EPUB session, welcome page, generated reading page
-  epub/            ZIP extraction, package/spine parsing, single-page merging
-  positions.rs     Per-book scroll position storage
-  settings.rs      Global preferences and recent books/searches
+  main.rs              CLI entry point and loading/launch flow
+  app/                 Application entry wrapper
+  reader/              EPUB sessions, welcome page, generated reading page
+  epub/                ZIP extraction, package/spine parsing, single-page merging
+  positions.rs         Per-book scroll position storage
+  settings.rs          Global preferences, recent books, recent searches
   renderer/
-    mod.rs         Blitz host, window/event integration, loading, zoom, history
-    menu.rs        Menu bar state and actions
-    search.rs      Whole-book find and highlight management
-    notes.rs       Footnote/endnote popovers
-    selection.rs   Selection context menu (copy/find)
+    mod.rs             Blitz host, window/event integration, loading, zoom, history
+    menu.rs            Menu bar state and actions
+    search.rs          Whole-book find and highlight management
+    notes.rs           Footnote and endnote popovers
+    selection.rs       Selection context menu (copy/find)
     text_selection.rs  Drag and multi-click text selection
-    recent.rs      Shared recent-book row UI
-    welcome.rs     Welcome-screen recent list
-    line_size.rs   Reading line-length dialog
-    loading.rs     Static loading/error pages
+    recent.rs          Shared recent-book row UI
+    welcome.rs         Welcome-screen recent list
+    line_size.rs       Reading line-length dialog
+    loading.rs         Loading and error pages
 vendor/
-  blitz-paint/     Local patch for themed selection highlight colors
+  blitz-paint/         Local patch for themed selection highlight colors
 scripts/
-  install.sh       AppImage build/install/uninstall and desktop integration
-  build-appimage.sh
+  install.sh           AppImage build/install/uninstall and desktop integration
+  build-appimage.sh    `cargo appimage` build with a custom AppRun
+data/
+  newepub.desktop      Desktop entry with EPUB MIME association
+  newepub.png          AppImage and desktop icon
+  newepub.svg          Scalable desktop icon
 samples/
-  lantern.epub     Small three-chapter sample book for manual testing
+  lantern.epub         Small three-chapter sample book
 ```
 
 ## How the single page works
 
 The Rust host extracts the EPUB and generates one `reader.html`:
 
-- all chapter `<link>` stylesheets and `<style>` blocks are merged into the page head (shared stylesheet links are deduplicated);
-- each chapter body becomes a `<section data-newepub-chapter="N">` in reading order, carrying the original body's class/style/dir/lang hooks;
-- relative resources become absolute `file://` URLs;
-- the book title, chapters, and host UI markup are embedded in one page with no scripts.
+- All chapter `<link>` stylesheets and `<style>` blocks are merged into the page head. Shared stylesheet links are deduplicated.
+- Each chapter body becomes a `<section data-newepub-chapter="N">` in reading order. The original body's class, style, dir, and lang attributes are copied onto the section.
+- Relative resource URLs become absolute `file://` URLs.
+- The book title, cover chapter markers, and host UI markup are embedded in the page. No scripts are included.
 
-Blitz lays out and paints that page in one native window; the Rust host owns all interaction: menus, find, selection, footnotes, history, zoom, settings, and external-link handling.
+Blitz lays out and paints that page in one native window. The Rust host handles menus, find, selection, footnotes, history, zoom, settings, and external links.
 
 ## Development
 
@@ -122,4 +128,4 @@ cargo test
 cargo clippy --all-targets
 ```
 
-Tests cover EPUB parsing/merging, settings persistence, search, menus, notes, recent books, welcome state, text selection ranges/shortcuts, and zoom restore. No screenshots or desktop automation are required.
+The tests cover EPUB parsing and merging, cover handling, settings persistence, search, menus, notes, recent books, welcome state, text selection, and zoom restore. They do not need screenshots or desktop automation.
