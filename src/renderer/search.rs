@@ -1150,9 +1150,9 @@ fn normalize_adjacent_text(doc: &mut BaseDocument, parents: &[NodeId]) {
 
 fn marker_style(active: bool) -> &'static str {
     if active {
-        "display:inline !important; color:inherit !important; background:rgba(110,110,110,0.55) !important; margin:0 !important; padding:0 !important; border:0 !important; outline:1px solid rgba(30,30,30,0.8) !important; box-shadow:none !important; text-shadow:none !important;"
+        "display:inline !important; background:rgba(110,110,110,0.55) !important; margin:0 !important; padding:0 !important; border:0 !important; outline:1px solid rgba(30,30,30,0.8) !important; box-shadow:none !important; text-shadow:none !important;"
     } else {
-        "display:inline !important; color:inherit !important; background:rgba(150,150,150,0.35) !important; margin:0 !important; padding:0 !important; border:0 !important; outline:none !important; box-shadow:none !important; text-shadow:none !important;"
+        "display:inline !important; background:rgba(150,150,150,0.35) !important; margin:0 !important; padding:0 !important; border:0 !important; outline:none !important; box-shadow:none !important; text-shadow:none !important;"
     }
 }
 
@@ -1194,7 +1194,7 @@ fn toggle_class(active: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blitz_dom::DocumentConfig;
+    use blitz_dom::{DocumentConfig, local_name};
     use blitz_html::HtmlDocument;
     use blitz_traits::shell::{ColorScheme, Viewport};
 
@@ -1358,6 +1358,32 @@ mod tests {
         assert!(!search.is_history_open());
         assert_eq!(search.matches.len(), 4);
         assert_eq!(count_text(&doc), "1 of 4");
+        search.close(&mut doc);
+    }
+
+    #[test]
+    fn only_the_active_match_uses_the_active_highlight_color() {
+        let mut doc = document();
+        doc.resolve_at_time_origin();
+        let mut search = SearchState::new(&doc);
+        search.open(&mut doc);
+        set_query(&mut doc, &mut search, "lantern");
+
+        let style_of = |doc: &HtmlDocument, marker: NodeId| {
+            doc.get_node(marker)
+                .and_then(|node| node.attr(local_name!("style")))
+                .unwrap_or("")
+                .to_string()
+        };
+        let first = search.matches[0].fragments[0];
+        let second = search.matches[1].fragments[0];
+        assert!(style_of(&doc, first).contains("110,110,110"));
+        assert!(style_of(&doc, second).contains("150,150,150"));
+        assert!(!style_of(&doc, first).contains("color:"));
+
+        search.step(&mut doc, 1);
+        assert!(style_of(&doc, first).contains("150,150,150"));
+        assert!(style_of(&doc, second).contains("110,110,110"));
         search.close(&mut doc);
     }
 

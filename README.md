@@ -28,6 +28,14 @@ Prerequisites are `cargo-appimage` and `appimagetool`:
 cargo install cargo-appimage
 ```
 
+To build the AppImage without installing it:
+
+```sh
+./scripts/build-appimage.sh
+```
+
+This runs `cargo appimage`, then repackages the AppDir with an `AppRun` that preserves the host's `XDG_DATA_DIRS` and bundled library path.
+
 Use `./scripts/install.sh --appimage path/to/newepub.AppImage` to install an existing build, `--prefix DIR` for another install prefix, or `--uninstall` to remove the integration.
 
 ## What it does

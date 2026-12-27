@@ -111,7 +111,8 @@ if [ -z "$APPIMAGE" ]; then
     printf 'Building Newepub AppImage...\n'
     (
         cd "$ROOT"
-        APPIMAGE_EXTRACT_AND_RUN=1 cargo appimage
+        cargo build --release --locked
+        ./scripts/build-appimage.sh
     )
 
     TARGET_DIR=$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 \
@@ -125,8 +126,9 @@ fi
 [ -f "$APPIMAGE" ] || die "AppImage not found: $APPIMAGE"
 [ -x "$APPIMAGE" ] || die "AppImage is not executable: $APPIMAGE"
 
-TMP_DESKTOP=$(mktemp "${TMPDIR:-/tmp}/newepub-desktop.XXXXXX")
-trap 'rm -f "$TMP_DESKTOP"' EXIT
+TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/newepub-install.XXXXXX")
+TMP_DESKTOP="$TMP_DIR/newepub.desktop"
+trap 'rm -rf "$TMP_DIR"' EXIT
 
 escape_desktop_path() {
     printf '%s' "$1" \
@@ -160,6 +162,7 @@ install -m 644 "$ROOT/data/newepub.svg" "$ICON_SVG_DIR/newepub.svg"
 update_caches
 
 if command -v xdg-mime >/dev/null 2>&1; then
+    mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}"
     xdg-mime default newepub.desktop application/epub+zip
 fi
 

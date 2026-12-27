@@ -10,7 +10,11 @@ use serde::{Deserialize, Serialize};
 
 const MAX_RECENT_SEARCHES: usize = 10;
 
-#[derive(Default, Serialize, Deserialize)]
+fn default_zoom() -> f32 {
+    1.0
+}
+
+#[derive(Serialize, Deserialize)]
 struct SettingsFile {
     #[serde(default)]
     version: u32,
@@ -18,12 +22,26 @@ struct SettingsFile {
     dark_mode: bool,
     #[serde(default)]
     recent_searches: Vec<String>,
+    #[serde(default = "default_zoom")]
+    zoom: f32,
+}
+
+impl Default for SettingsFile {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            dark_mode: false,
+            recent_searches: Vec::new(),
+            zoom: default_zoom(),
+        }
+    }
 }
 
 pub struct SettingsStore {
     path: PathBuf,
     dark_mode: bool,
     recent_searches: Vec<String>,
+    zoom: f32,
 }
 
 impl SettingsStore {
@@ -36,6 +54,11 @@ impl SettingsStore {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<SettingsFile>(&bytes).ok())
             .unwrap_or_default();
+        let zoom = if file.zoom.is_finite() && file.zoom > 0.0 {
+            file.zoom
+        } else {
+            default_zoom()
+        };
         Self {
             path,
             dark_mode: file.dark_mode,
@@ -45,11 +68,24 @@ impl SettingsStore {
                 .filter(|query| !query.trim().is_empty())
                 .take(MAX_RECENT_SEARCHES)
                 .collect(),
+            zoom,
         }
     }
 
     pub fn dark_mode(&self) -> bool {
         self.dark_mode
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32) -> Result<()> {
+        if !zoom.is_finite() || zoom <= 0.0 || (self.zoom - zoom).abs() < f32::EPSILON {
+            return Ok(());
+        }
+        self.zoom = zoom;
+        self.save()
     }
 
     pub fn set_dark_mode(&mut self, dark_mode: bool) -> Result<()> {
@@ -93,6 +129,7 @@ impl SettingsStore {
             version: 1,
             dark_mode: self.dark_mode,
             recent_searches: self.recent_searches.clone(),
+            zoom: self.zoom,
         };
         let mut temp = tempfile::NamedTempFile::new_in(parent)
             .with_context(|| format!("creating temporary file in {}", parent.display()))?;
@@ -153,5 +190,17 @@ mod tests {
             reloaded.recent_searches(),
             &["lantern".to_string(), "keeper".to_string()]
         );
+    }
+
+    #[test]
+    fn persists_zoom_level() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config").join("settings.json");
+        let mut store = SettingsStore::load_from(path.clone());
+        assert!((store.zoom() - 1.0).abs() < 1e-6);
+
+        store.set_zoom(1.4).unwrap();
+        let reloaded = SettingsStore::load_from(path);
+        assert!((reloaded.zoom() - 1.4).abs() < 1e-6);
     }
 }

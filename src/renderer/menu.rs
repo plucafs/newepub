@@ -22,6 +22,8 @@ pub const MENU_DARK_LABEL_ID: &str = "newepub-menu-dark-label";
 pub const MENU_ZOOM_IN_ID: &str = "newepub-menu-zoom-in";
 pub const MENU_ZOOM_OUT_ID: &str = "newepub-menu-zoom-out";
 pub const MENU_ZOOM_RESET_ID: &str = "newepub-menu-zoom-reset";
+pub const MENU_FULLSCREEN_ID: &str = "newepub-menu-fullscreen";
+pub const MENU_FULLSCREEN_LABEL_ID: &str = "newepub-menu-fullscreen-label";
 pub const MENU_FIND_ID: &str = "newepub-menu-find";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +40,7 @@ pub enum MenuControl {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    Fullscreen,
     Find,
 }
 
@@ -56,6 +59,8 @@ pub struct MenuState {
     edit_id: Option<NodeId>,
     edit_popup_id: Option<NodeId>,
     dark_label_id: Option<NodeId>,
+    fullscreen_id: Option<NodeId>,
+    fullscreen_label_id: Option<NodeId>,
     open: Option<OpenMenu>,
     dark: bool,
 }
@@ -70,6 +75,8 @@ impl MenuState {
             edit_id: doc.get_element_by_id(MENU_EDIT_ID),
             edit_popup_id: doc.get_element_by_id(MENU_EDIT_POPUP_ID),
             dark_label_id: doc.get_element_by_id(MENU_DARK_LABEL_ID),
+            fullscreen_id: doc.get_element_by_id(MENU_FULLSCREEN_ID),
+            fullscreen_label_id: doc.get_element_by_id(MENU_FULLSCREEN_LABEL_ID),
             open: None,
             dark: false,
         };
@@ -170,6 +177,43 @@ impl MenuState {
         self.show_menu(doc, None);
     }
 
+    pub fn set_fullscreen_state(&mut self, doc: &mut BaseDocument, active: bool) {
+        let label = if active {
+            "✓ Fullscreen"
+        } else {
+            "Fullscreen"
+        };
+        let label_id = self.fullscreen_label_id;
+        let text_id = label_id.and_then(|id| {
+            doc.get_node(id)
+                .and_then(|node| node.children.first().copied())
+                .filter(|child| doc.get_node(*child).is_some_and(|node| node.is_text_node()))
+        });
+        let fullscreen_id = self.fullscreen_id;
+        let mut mutations = doc.mutate();
+        if let Some(fullscreen_id) = fullscreen_id {
+            mutations.set_attribute(
+                fullscreen_id,
+                qual_name!("class"),
+                if active { "is-active" } else { "" },
+            );
+            mutations.set_attribute(
+                fullscreen_id,
+                qual_name!("aria-checked"),
+                if active { "true" } else { "false" },
+            );
+        }
+        if let Some(label_id) = label_id {
+            if let Some(text_id) = text_id {
+                mutations.set_node_text(text_id, label);
+            } else {
+                let text_node = mutations.create_text_node(label);
+                mutations.replace_children(label_id, &[text_node]);
+            }
+        }
+        mutations.flush();
+    }
+
     pub fn toggle_dark(&mut self, doc: &mut BaseDocument) {
         self.dark = !self.dark;
         let root_id = doc.root_element().id;
@@ -235,6 +279,7 @@ pub fn control_at(doc: &BaseDocument, x: f32, y: f32) -> Option<MenuControl> {
                 MENU_ZOOM_IN_ID => Some(MenuControl::ZoomIn),
                 MENU_ZOOM_OUT_ID => Some(MenuControl::ZoomOut),
                 MENU_ZOOM_RESET_ID => Some(MenuControl::ZoomReset),
+                MENU_FULLSCREEN_ID => Some(MenuControl::Fullscreen),
                 MENU_FIND_ID => Some(MenuControl::Find),
                 MENU_BAR_ID => Some(MenuControl::Bar),
                 _ => None,
@@ -259,8 +304,13 @@ mod tests {
         HtmlDocument::from_html(
             r#"<!doctype html><html><body>
                 <div id="newepub-menubar">
+                    <button id="newepub-menu-file" aria-expanded="false">File</button>
+                    <div id="newepub-menu-file-popup" style="display:none">
+                        <button id="newepub-menu-open">Open</button>
+                    </div>
                     <button id="newepub-menu-view" aria-expanded="false">View</button>
                     <div id="newepub-menu-view-popup" style="display:none">
+                        <button id="newepub-menu-fullscreen" aria-checked="false"><span id="newepub-menu-fullscreen-label">Fullscreen</span></button>
                         <button id="newepub-menu-dark" aria-checked="false"><span id="newepub-menu-dark-label">Dark mode</span></button>
                     </div>
                     <button id="newepub-menu-edit" aria-expanded="false">Edit</button>
@@ -283,9 +333,16 @@ mod tests {
         let mut menu = MenuState::new(&mut doc, false);
         assert!(!menu.is_open());
 
+        menu.toggle_file(&mut doc);
+        assert!(menu.is_open());
+        doc.resolve_at_time_origin();
+        let file_popup = doc.get_element_by_id(MENU_FILE_POPUP_ID).unwrap();
+        assert_eq!(doc.resolved_style_value(file_popup, "display"), "block");
+
         menu.toggle_view(&mut doc);
         assert!(menu.is_open());
         doc.resolve_at_time_origin();
+        assert_eq!(doc.resolved_style_value(file_popup, "display"), "none");
         let popup = doc.get_element_by_id(MENU_VIEW_POPUP_ID).unwrap();
         assert_eq!(doc.resolved_style_value(popup, "display"), "block");
 
@@ -326,6 +383,20 @@ mod tests {
                 .map(|node| node.text_content())
                 .as_deref(),
             Some("Dark mode")
+        );
+
+        menu.set_fullscreen_state(&mut doc, true);
+        let fullscreen = doc.get_element_by_id(MENU_FULLSCREEN_ID).unwrap();
+        assert_eq!(
+            doc.get_node(fullscreen)
+                .and_then(|node| node.attr(local_name!("aria-checked"))),
+            Some("true")
+        );
+        assert_eq!(
+            doc.get_node(fullscreen)
+                .map(|node| node.text_content())
+                .as_deref(),
+            Some("✓ Fullscreen")
         );
 
         menu.close(&mut doc);

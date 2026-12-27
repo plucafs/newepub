@@ -82,6 +82,7 @@ pub fn run(session: Session) -> Result<()> {
     let search_wakeup = Arc::new(Mutex::new(None::<Instant>));
     let distraction_mode = Arc::new(AtomicBool::new(false));
     let pinch_requests = Arc::new(Mutex::new(Vec::<f64>::new()));
+    let fullscreen_requests = Arc::new(Mutex::new(Vec::<bool>::new()));
 
     let pending_navigation = Arc::new(Mutex::new(Vec::<Url>::new()));
     let navigation_provider = Arc::new(ReaderNavigationProvider {
@@ -112,6 +113,7 @@ pub fn run(session: Session) -> Result<()> {
         Arc::clone(&search_wakeup),
         Arc::clone(&distraction_mode),
         Arc::clone(&pinch_requests),
+        Arc::clone(&fullscreen_requests),
     );
 
     let renderer = VelloWindowRenderer::new();
@@ -128,6 +130,7 @@ pub fn run(session: Session) -> Result<()> {
         search_wakeup,
         distraction_mode,
         pinch_requests,
+        fullscreen_requests,
     };
     event_loop
         .run_app(Box::new(application))
@@ -142,6 +145,33 @@ struct ReaderApplication {
     search_wakeup: Arc<Mutex<Option<Instant>>>,
     distraction_mode: Arc<AtomicBool>,
     pinch_requests: Arc<Mutex<Vec<f64>>>,
+    fullscreen_requests: Arc<Mutex<Vec<bool>>>,
+}
+
+impl ReaderApplication {
+    fn apply_fullscreen_requests(&mut self) {
+        let entering = {
+            let mut requests = self
+                .fullscreen_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entering = requests.last().copied();
+            requests.clear();
+            entering
+        };
+        let Some(entering) = entering else {
+            return;
+        };
+        self.distraction_mode.store(entering, Ordering::Relaxed);
+        for view in self.inner.windows.values_mut() {
+            view.window.set_fullscreen(if entering {
+                Some(Fullscreen::Borderless(None))
+            } else {
+                None
+            });
+            view.request_redraw();
+        }
+    }
 }
 
 impl ApplicationHandler for ReaderApplication {
@@ -212,18 +242,36 @@ impl ApplicationHandler for ReaderApplication {
 
     fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
         self.inner.proxy_wake_up(event_loop);
+        self.apply_fullscreen_requests();
     }
 
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
+        self.apply_fullscreen_requests();
         self.inner.about_to_wait(event_loop);
         let pending_open = PENDING_OPEN
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some(path) = pending_open {
-            match std::env::current_exe()
-                .and_then(|executable| Command::new(executable).arg(&path).spawn())
-            {
+            let executable = std::env::var_os("APPIMAGE")
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_exe().ok());
+            let spawned = executable.map_or_else(
+                || {
+                    Err(std::io::Error::other(
+                        "cannot locate the Newepub executable",
+                    ))
+                },
+                |executable| {
+                    Command::new(executable)
+                        .arg(&path)
+                        .env_remove("APPDIR")
+                        .env_remove("APPIMAGE")
+                        .env_remove("OWD")
+                        .spawn()
+                },
+            );
+            match spawned {
                 Ok(_) => {
                     event_loop.exit();
                     return;
@@ -269,6 +317,7 @@ struct ReaderDocument {
     distraction_applied: bool,
     chrome_visible: bool,
     pinch_requests: Arc<Mutex<Vec<f64>>>,
+    fullscreen_requests: Arc<Mutex<Vec<bool>>>,
     pinch_accum: f64,
     touch_tap: Option<TouchTapState>,
     history: Vec<ReadingPosition>,
@@ -329,6 +378,23 @@ fn zoom_action_for_key(key: &BlitzKeyEvent) -> Option<ZoomAction> {
         Code::Digit0 | Code::Numpad0 => Some(ZoomAction::Reset),
         _ => None,
     }
+}
+
+fn external_browser_url(url: &Url) -> Option<String> {
+    match url.scheme() {
+        "http" | "https" => Some(url.to_string()),
+        _ => None,
+    }
+}
+
+fn open_in_browser(target: &str) {
+    if Command::new("xdg-open").arg(target).spawn().is_ok() {
+        return;
+    }
+    if Command::new("gio").args(["open", target]).spawn().is_ok() {
+        return;
+    }
+    eprintln!("newepub: could not open external link in browser: {target}");
 }
 
 fn dynamic_attr(name: &str) -> QualName {
@@ -436,6 +502,7 @@ impl ReaderDocument {
         search_wakeup: Arc<Mutex<Option<Instant>>>,
         distraction_mode: Arc<AtomicBool>,
         pinch_requests: Arc<Mutex<Vec<f64>>>,
+        fullscreen_requests: Arc<Mutex<Vec<bool>>>,
     ) -> Self {
         let thumb_id = inner.get_element_by_id("newepub-scrollbar-thumb");
         let indicator_id = inner.get_element_by_id("newepub-autoscroll-indicator");
@@ -446,6 +513,8 @@ impl ReaderDocument {
         let selection_menu = SelectionMenuState::new(&inner);
         let notes = NotePopoverState::new(&inner);
         let menu = MenuState::new(&mut inner, settings.dark_mode());
+        let initial_zoom = settings.zoom().clamp(MIN_ZOOM, MAX_ZOOM);
+        inner.zoom_to(initial_zoom);
         let history_back_id = inner.get_element_by_id(menu::HISTORY_BACK_ID);
         let history_forward_id = inner.get_element_by_id(menu::HISTORY_FORWARD_ID);
         Self {
@@ -468,6 +537,7 @@ impl ReaderDocument {
             distraction_applied: false,
             chrome_visible: true,
             pinch_requests,
+            fullscreen_requests,
             pinch_accum: 0.0,
             touch_tap: None,
             history: Vec::new(),
@@ -603,7 +673,14 @@ impl ReaderDocument {
         };
         let mut navigated = false;
         for url in pending {
-            navigated |= self.navigate_to_book_url(&url);
+            if self.navigate_to_book_url(&url) {
+                navigated = true;
+                continue;
+            }
+            if let Some(target) = external_browser_url(&url) {
+                open_in_browser(&target);
+                navigated = true;
+            }
         }
         navigated
     }
@@ -825,9 +902,23 @@ impl ReaderDocument {
             let scroll_y = self.inner.viewport_scroll().y;
             self.pending_zoom_anchor = Some(scroll_y + viewport_height * 0.5);
         }
-        let doc: &mut BaseDocument = &mut self.inner;
-        doc.zoom_to(next);
+        {
+            let doc: &mut BaseDocument = &mut self.inner;
+            doc.zoom_to(next);
+        }
+        if let Err(error) = self.settings.set_zoom(next) {
+            eprintln!("newepub: could not save zoom level: {error:#}");
+        }
         self.request_redraw();
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        let entering = !self.distraction_applied;
+        self.fullscreen_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(entering);
+        self.proxy.wake_up();
     }
 
     fn apply_pinch_requests(&mut self) {
@@ -879,6 +970,7 @@ impl ReaderDocument {
             }
             mutations.flush();
         }
+        self.menu.set_fullscreen_state(&mut self.inner, active);
         self.chrome_visible = !active;
         self.request_redraw();
     }
@@ -1198,6 +1290,10 @@ impl ReaderDocument {
                 MenuControl::ZoomReset => {
                     self.menu.close(&mut self.inner);
                     self.apply_zoom(ZoomAction::Reset);
+                }
+                MenuControl::Fullscreen => {
+                    self.menu.close(&mut self.inner);
+                    self.toggle_fullscreen();
                 }
                 MenuControl::Find => {
                     self.menu.close(&mut self.inner);
@@ -1842,6 +1938,24 @@ mod tests {
         assert!(is_epub_file(Path::new("book.epub")));
         assert!(!is_epub_file(Path::new("book.pdf")));
         assert!(!is_epub_file(Path::new("book")));
+    }
+
+    #[test]
+    fn only_http_links_open_in_the_default_browser() {
+        let https = Url::parse("https://example.com/book").unwrap();
+        let http = Url::parse("http://example.com/").unwrap();
+        let file = Url::parse("file:///tmp/book/chapter.xhtml").unwrap();
+        let script = Url::parse("javascript:alert(1)").unwrap();
+        assert_eq!(
+            external_browser_url(&https),
+            Some("https://example.com/book".to_string())
+        );
+        assert_eq!(
+            external_browser_url(&http),
+            Some("http://example.com/".to_string())
+        );
+        assert_eq!(external_browser_url(&file), None);
+        assert_eq!(external_browser_url(&script), None);
     }
 
     #[test]
