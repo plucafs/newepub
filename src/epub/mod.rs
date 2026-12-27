@@ -253,7 +253,6 @@ html {
 }
 body[data-newepub-book="true"] {
   box-sizing: content-box !important;
-  max-width: 66ch !important;
   margin-left: auto !important;
   margin-right: auto !important;
   padding-top: 46px !important;
@@ -461,6 +460,87 @@ html[data-newepub-chrome-hidden="true"] #newepub-menubar {
   cursor: pointer;
 }
 #newepub-selection-menu button:hover { background: rgba(0, 0, 0, 0.08); }
+#newepub-line-size-backdrop {
+  display: none;
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 2147483646;
+  background: rgba(0, 0, 0, 0.32);
+}
+#newepub-line-size-dialog {
+  display: none;
+  position: fixed;
+  top: 100px;
+  left: 50%;
+  z-index: 2147483647;
+  box-sizing: border-box;
+  width: 320px;
+  margin-left: -160px;
+  padding: 16px 18px;
+  border: 1px solid rgba(0, 0, 0, 0.28);
+  background: #fcfcfc;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.32);
+  color: #242424;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 13px;
+}
+#newepub-line-size-title {
+  margin-bottom: 12px;
+  font-size: 14px;
+  font-weight: 600;
+}
+#newepub-line-size-label {
+  display: block;
+  margin-bottom: 6px;
+  color: #555555;
+  font-size: 12px;
+}
+#newepub-line-size-input {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 32px;
+  margin: 0;
+  padding: 0 8px;
+  border: 1px solid rgba(0, 0, 0, 0.3);
+  outline: none;
+  background: #ffffff;
+  color: #242424;
+  font: inherit;
+  font-size: 14px;
+}
+#newepub-line-size-input:focus { border-color: #555555; }
+#newepub-line-size-error {
+  min-height: 16px;
+  margin-top: 6px;
+  color: #a03030;
+  font-size: 11px;
+}
+#newepub-line-size-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+#newepub-line-size-dialog button {
+  height: 28px;
+  margin-left: 8px;
+  padding: 0 12px;
+  border: 1px solid rgba(0, 0, 0, 0.22);
+  background: #efefef;
+  color: #222222;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+#newepub-line-size-dialog button:hover { background: #e0e0e0; }
+#newepub-line-size-apply {
+  border-color: #2f5f8f !important;
+  background: #3b6ea5 !important;
+  color: #ffffff !important;
+}
 #newepub-note-popover {
   display: none;
   position: fixed;
@@ -564,6 +644,7 @@ html[data-newepub-chrome-hidden="true"] #newepub-menubar {
   outline: none;
 }
 #newepub-menu-file-popup,
+#newepub-menu-recent-popup,
 #newepub-menu-view-popup,
 #newepub-menu-edit-popup {
   display: none;
@@ -578,9 +659,11 @@ html[data-newepub-chrome-hidden="true"] #newepub-menubar {
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.24);
 }
 #newepub-menu-file-popup { left: 84px; min-width: 190px; }
+#newepub-menu-recent-popup { top: 64px; left: 268px; min-width: 280px; max-width: 420px; }
 #newepub-menu-edit-popup { left: 130px; min-width: 210px; }
 #newepub-menu-view-popup { left: 172px; min-width: 236px; }
 #newepub-menu-file-popup button,
+#newepub-menu-recent-popup button,
 #newepub-menu-view-popup button,
 #newepub-menu-edit-popup button {
   display: flex;
@@ -594,9 +677,30 @@ html[data-newepub-chrome-hidden="true"] #newepub-menubar {
   color: #1f1f1f;
   text-align: left;
 }
+#newepub-menu-recent-popup button {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 #newepub-menu-file-popup button:hover,
+#newepub-menu-recent-popup button:hover,
 #newepub-menu-view-popup button:hover,
 #newepub-menu-edit-popup button:hover { background: rgba(0, 0, 0, 0.09); }
+#newepub-menu-recent-empty {
+  display: none;
+  height: 25px;
+  padding: 0 14px;
+  color: #777777;
+  font-size: 12px;
+  line-height: 25px;
+  white-space: nowrap;
+}
+.newepub-menu-submenu-arrow {
+  margin-left: 28px;
+  color: #6f6f6f;
+  font-size: 13px;
+}
 #newepub-menubar button:disabled {
   opacity: 0.35;
   cursor: default;
@@ -658,6 +762,7 @@ html.newepub-dark #newepub-menubar button:focus-visible {
   background: rgba(255, 255, 255, 0.1);
 }
 html.newepub-dark #newepub-menu-file-popup,
+html.newepub-dark #newepub-menu-recent-popup,
 html.newepub-dark #newepub-menu-view-popup,
 html.newepub-dark #newepub-menu-edit-popup {
   border-color: rgba(0, 0, 0, 0.8);
@@ -665,14 +770,18 @@ html.newepub-dark #newepub-menu-edit-popup {
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.5);
 }
 html.newepub-dark #newepub-menu-file-popup button,
+html.newepub-dark #newepub-menu-recent-popup button,
 html.newepub-dark #newepub-menu-view-popup button,
 html.newepub-dark #newepub-menu-edit-popup button { color: #e6e6e6; }
 html.newepub-dark #newepub-menu-file-popup button:hover,
+html.newepub-dark #newepub-menu-recent-popup button:hover,
 html.newepub-dark #newepub-menu-view-popup button:hover,
 html.newepub-dark #newepub-menu-edit-popup button:hover { background: rgba(255, 255, 255, 0.1); }
+html.newepub-dark #newepub-menu-recent-empty { color: #a0a0a0; }
 html.newepub-dark #newepub-menu-dark.is-active,
 html.newepub-dark #newepub-menu-fullscreen.is-active { color: #ffffff; }
 html.newepub-dark .newepub-menu-shortcut { color: #a0a0a0; }
+html.newepub-dark .newepub-menu-submenu-arrow { color: #a0a0a0; }
 html.newepub-dark .newepub-menu-sep { background: rgba(255, 255, 255, 0.16); }
 html.newepub-dark .newepub-menu-vsep { background: rgba(255, 255, 255, 0.2); }
 html.newepub-dark #newepub-menubar button:disabled:hover {
@@ -704,6 +813,29 @@ html.newepub-dark #newepub-selection-menu {
 }
 html.newepub-dark #newepub-selection-menu button { color: #e6e6e6; }
 html.newepub-dark #newepub-selection-menu button:hover { background: rgba(255, 255, 255, 0.1); }
+html.newepub-dark #newepub-line-size-dialog {
+  border-color: rgba(255, 255, 255, 0.18);
+  background: #2a2a2a;
+  color: #e6e6e6;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
+}
+html.newepub-dark #newepub-line-size-label { color: #b8b8b8; }
+html.newepub-dark #newepub-line-size-input {
+  border-color: rgba(255, 255, 255, 0.24);
+  background: #1e1e1e;
+  color: #e6e6e6;
+}
+html.newepub-dark #newepub-line-size-dialog button {
+  border-color: rgba(255, 255, 255, 0.2);
+  background: #3a3a3a;
+  color: #e6e6e6;
+}
+html.newepub-dark #newepub-line-size-dialog button:hover { background: #4a4a4a; }
+html.newepub-dark #newepub-line-size-apply {
+  border-color: #4a79a8 !important;
+  background: #3b6ea5 !important;
+  color: #ffffff !important;
+}
 html.newepub-dark #newepub-note-popover {
   border-color: rgba(255, 255, 255, 0.18);
   background: #2a2a2a;
@@ -762,6 +894,16 @@ const SCROLLBAR_HTML: &str = concat!(
     r#"<button id="newepub-note-back" type="button">Back to reference</button>"#,
     r#"<button id="newepub-note-close" type="button" title="Close note" aria-label="Close note">&#215;</button>"#,
     r#"</span></div><div id="newepub-note-body"></div></div>"#,
+    r#"<div id="newepub-line-size-backdrop" aria-hidden="true"></div>"#,
+    r#"<div id="newepub-line-size-dialog" role="dialog" aria-modal="true" aria-label="Line size">"#,
+    r#"<div id="newepub-line-size-title">Line size</div>"#,
+    r#"<label id="newepub-line-size-label" for="newepub-line-size-input">Characters per line</label>"#,
+    r#"<input id="newepub-line-size-input" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-label="Characters per line">"#,
+    r#"<div id="newepub-line-size-error" aria-live="polite"></div>"#,
+    r#"<div id="newepub-line-size-actions">"#,
+    r#"<button id="newepub-line-size-cancel" type="button">Cancel</button>"#,
+    r#"<button id="newepub-line-size-apply" type="button">Apply</button>"#,
+    r#"</div></div>"#,
 );
 
 /// Build one HTML page containing every spine document, and return its path.
@@ -806,6 +948,17 @@ pub fn write_single_page(book_dir: &Path, book: &Book) -> Result<PathBuf> {
         r#"<button id="newepub-menu-file" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false">File</button>"#,
         r#"<div id="newepub-menu-file-popup" role="menu">"#,
         r#"<button id="newepub-menu-open" type="button" role="menuitem"><span>Open…</span><span class="newepub-menu-shortcut">Ctrl+O</span></button>"#,
+        r#"<span class="newepub-menu-sep" aria-hidden="true"></span>"#,
+        r#"<button id="newepub-menu-recent" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false"><span>Recent</span><span class="newepub-menu-submenu-arrow" aria-hidden="true">&#8250;</span></button>"#,
+        r#"</div>"#,
+        r#"<div id="newepub-menu-recent-popup" role="menu" aria-label="Recent books">"#,
+        r#"<button id="newepub-recent-book-0" type="button" role="menuitem" style="display:none"></button>"#,
+        r#"<button id="newepub-recent-book-1" type="button" role="menuitem" style="display:none"></button>"#,
+        r#"<button id="newepub-recent-book-2" type="button" role="menuitem" style="display:none"></button>"#,
+        r#"<button id="newepub-recent-book-3" type="button" role="menuitem" style="display:none"></button>"#,
+        r#"<button id="newepub-recent-book-4" type="button" role="menuitem" style="display:none"></button>"#,
+        r#"<button id="newepub-recent-book-5" type="button" role="menuitem" style="display:none"></button>"#,
+        r#"<div id="newepub-menu-recent-empty" role="menuitem" aria-disabled="true">No recent books</div>"#,
         r#"</div>"#,
         r#"<button id="newepub-menu-edit" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false">Edit</button>"#,
         r#"<div id="newepub-menu-edit-popup" role="menu">"#,
@@ -814,6 +967,7 @@ pub fn write_single_page(book_dir: &Path, book: &Book) -> Result<PathBuf> {
         r#"<button id="newepub-menu-view" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false">View</button>"#,
         r#"<div id="newepub-menu-view-popup" role="menu">"#,
         r#"<button id="newepub-menu-fullscreen" type="button" role="menuitemcheckbox" aria-checked="false"><span id="newepub-menu-fullscreen-label">Fullscreen</span><span class="newepub-menu-shortcut">F11</span></button>"#,
+        r#"<button id="newepub-menu-line-size" type="button" role="menuitem"><span>Line size…</span></button>"#,
         r#"<span class="newepub-menu-sep" aria-hidden="true"></span>"#,
         r#"<button id="newepub-menu-dark" type="button" role="menuitemcheckbox" aria-checked="false"><span id="newepub-menu-dark-label">Dark mode</span><span class="newepub-menu-shortcut">Ctrl+Shift+D</span></button>"#,
         r#"<span class="newepub-menu-sep" aria-hidden="true"></span>"#,
@@ -1481,11 +1635,20 @@ mod tests {
         assert!(page.contains("id=\"newepub-menu-file\""));
         assert!(page.contains("id=\"newepub-menu-file-popup\""));
         assert!(page.contains("id=\"newepub-menu-open\""));
+        assert!(page.contains("id=\"newepub-menu-recent\""));
+        assert!(page.contains("id=\"newepub-menu-recent-popup\""));
+        assert!(page.contains("id=\"newepub-menu-recent-empty\""));
+        for index in 0..6 {
+            assert!(page.contains(&format!("id=\"newepub-recent-book-{index}\"")));
+        }
         assert!(page.contains("id=\"newepub-menu-view\""));
         assert!(page.contains("id=\"newepub-menu-edit\""));
         assert!(page.contains("id=\"newepub-menu-edit-popup\""));
         assert!(page.contains("id=\"newepub-menu-fullscreen\""));
         assert!(page.contains("id=\"newepub-menu-fullscreen-label\""));
+        assert!(page.contains("id=\"newepub-menu-line-size\""));
+        assert!(page.contains("id=\"newepub-line-size-dialog\""));
+        assert!(page.contains("id=\"newepub-line-size-input\""));
         assert!(page.contains("id=\"newepub-menu-dark\""));
         assert!(page.contains("id=\"newepub-menu-zoom-in\""));
         assert!(page.contains("id=\"newepub-menu-zoom-out\""));
@@ -1505,6 +1668,6 @@ mod tests {
             "the shared stylesheet link must be deduplicated"
         );
         assert!(page.contains("section[data-newepub-chapter]"));
-        assert!(page.contains("max-width: 66ch"));
+        assert!(!page.contains("max-width: 66ch"));
     }
 }

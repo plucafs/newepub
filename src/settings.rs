@@ -3,15 +3,20 @@
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 const MAX_RECENT_SEARCHES: usize = 10;
+const MAX_RECENT_BOOKS: usize = 6;
 
 fn default_zoom() -> f32 {
     1.0
+}
+
+fn default_line_length() -> u32 {
+    66
 }
 
 #[derive(Serialize, Deserialize)]
@@ -24,6 +29,10 @@ struct SettingsFile {
     recent_searches: Vec<String>,
     #[serde(default = "default_zoom")]
     zoom: f32,
+    #[serde(default = "default_line_length")]
+    line_length: u32,
+    #[serde(default)]
+    recent_books: Vec<String>,
 }
 
 impl Default for SettingsFile {
@@ -33,6 +42,8 @@ impl Default for SettingsFile {
             dark_mode: false,
             recent_searches: Vec::new(),
             zoom: default_zoom(),
+            line_length: default_line_length(),
+            recent_books: Vec::new(),
         }
     }
 }
@@ -42,6 +53,8 @@ pub struct SettingsStore {
     dark_mode: bool,
     recent_searches: Vec<String>,
     zoom: f32,
+    line_length: u32,
+    recent_books: Vec<String>,
 }
 
 impl SettingsStore {
@@ -59,6 +72,11 @@ impl SettingsStore {
         } else {
             default_zoom()
         };
+        let line_length = if (20..=200).contains(&file.line_length) {
+            file.line_length
+        } else {
+            default_line_length()
+        };
         Self {
             path,
             dark_mode: file.dark_mode,
@@ -69,6 +87,13 @@ impl SettingsStore {
                 .take(MAX_RECENT_SEARCHES)
                 .collect(),
             zoom,
+            line_length,
+            recent_books: file
+                .recent_books
+                .into_iter()
+                .filter(|path| !path.trim().is_empty())
+                .take(MAX_RECENT_BOOKS)
+                .collect(),
         }
     }
 
@@ -78,6 +103,18 @@ impl SettingsStore {
 
     pub fn zoom(&self) -> f32 {
         self.zoom
+    }
+
+    pub fn line_length(&self) -> u32 {
+        self.line_length
+    }
+
+    pub fn set_line_length(&mut self, line_length: u32) -> Result<()> {
+        if self.line_length == line_length {
+            return Ok(());
+        }
+        self.line_length = line_length;
+        self.save()
     }
 
     pub fn set_zoom(&mut self, zoom: f32) -> Result<()> {
@@ -98,6 +135,25 @@ impl SettingsStore {
 
     pub fn recent_searches(&self) -> &[String] {
         &self.recent_searches
+    }
+
+    pub fn recent_books(&self) -> &[String] {
+        &self.recent_books
+    }
+
+    pub fn add_recent_book(&mut self, path: &Path) -> Result<()> {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let key = canonical.to_string_lossy().into_owned();
+        if key.is_empty() {
+            return Ok(());
+        }
+        if self.recent_books.first().is_some_and(|first| first == &key) {
+            return Ok(());
+        }
+        self.recent_books.retain(|existing| existing != &key);
+        self.recent_books.insert(0, key);
+        self.recent_books.truncate(MAX_RECENT_BOOKS);
+        self.save()
     }
 
     pub fn add_recent_search(&mut self, query: &str) -> Result<()> {
@@ -130,6 +186,8 @@ impl SettingsStore {
             dark_mode: self.dark_mode,
             recent_searches: self.recent_searches.clone(),
             zoom: self.zoom,
+            line_length: self.line_length,
+            recent_books: self.recent_books.clone(),
         };
         let mut temp = tempfile::NamedTempFile::new_in(parent)
             .with_context(|| format!("creating temporary file in {}", parent.display()))?;
@@ -202,5 +260,51 @@ mod tests {
         store.set_zoom(1.4).unwrap();
         let reloaded = SettingsStore::load_from(path);
         assert!((reloaded.zoom() - 1.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn keeps_the_six_most_recent_books_in_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config").join("settings.json");
+        let mut store = SettingsStore::load_from(path.clone());
+        for index in 0..8 {
+            let book = temp.path().join(format!("book-{index}.epub"));
+            fs::write(&book, b"epub").unwrap();
+            store.add_recent_book(&book).unwrap();
+        }
+        let reloaded = SettingsStore::load_from(path);
+        let names: Vec<String> = reloaded
+            .recent_books()
+            .iter()
+            .map(|path| {
+                Path::new(path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "book-7.epub",
+                "book-6.epub",
+                "book-5.epub",
+                "book-4.epub",
+                "book-3.epub",
+                "book-2.epub"
+            ]
+        );
+    }
+
+    #[test]
+    fn persists_line_length() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config").join("settings.json");
+        let mut store = SettingsStore::load_from(path.clone());
+        assert_eq!(store.line_length(), 66);
+
+        store.set_line_length(54).unwrap();
+        assert_eq!(SettingsStore::load_from(path).line_length(), 54);
     }
 }

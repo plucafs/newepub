@@ -15,10 +15,17 @@ fn main() {
 }
 
 fn run() -> anyhow::Result<()> {
-    let Some(path) = std::env::args_os().nth(1) else {
-        anyhow::bail!("usage: newepub <book.epub>");
+    let path = std::env::args_os().nth(1).map(PathBuf::from);
+    let session = match path {
+        Some(path) => {
+            let session = reader::Session::open(&path)?;
+            let mut settings = settings::SettingsStore::load();
+            if let Err(error) = settings.add_recent_book(&path) {
+                eprintln!("newepub: could not save recent books: {error:#}");
+            }
+            session
+        }
+        None => reader::Session::welcome()?,
     };
-    let path = PathBuf::from(path);
-    let session = reader::Session::open(&path)?;
     app::run(session)
 }

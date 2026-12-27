@@ -46,11 +46,13 @@ use crate::positions::PositionStore;
 use crate::reader::Session;
 use crate::settings::SettingsStore;
 
+mod line_size;
 mod menu;
 mod notes;
 mod search;
 mod selection;
 
+use line_size::{LineSizeControl, LineSizeDialogState};
 use menu::{MENU_BAR_HEIGHT, MenuControl, MenuState};
 use notes::{NoteControl, NotePopoverState};
 use search::{FindControl, SearchState};
@@ -68,7 +70,12 @@ const MIN_ZOOM: f32 = 0.5;
 const MAX_ZOOM: f32 = 3.0;
 const ZOOM_STEP: f32 = 0.1;
 
-static PENDING_OPEN: Mutex<Option<PathBuf>> = Mutex::new(None);
+struct PendingOpen {
+    path: PathBuf,
+    close_current: bool,
+}
+
+static PENDING_OPEN: Mutex<Option<PendingOpen>> = Mutex::new(None);
 
 /// Render a prepared session in a native Blitz window.
 pub fn run(session: Session) -> Result<()> {
@@ -252,32 +259,19 @@ impl ApplicationHandler for ReaderApplication {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        if let Some(path) = pending_open {
-            let executable = std::env::var_os("APPIMAGE")
-                .map(PathBuf::from)
-                .or_else(|| std::env::current_exe().ok());
-            let spawned = executable.map_or_else(
-                || {
-                    Err(std::io::Error::other(
-                        "cannot locate the Newepub executable",
-                    ))
-                },
-                |executable| {
-                    Command::new(executable)
-                        .arg(&path)
-                        .env_remove("APPDIR")
-                        .env_remove("APPIMAGE")
-                        .env_remove("OWD")
-                        .spawn()
-                },
-            );
-            match spawned {
-                Ok(_) => {
-                    event_loop.exit();
-                    return;
+        if let Some(request) = pending_open {
+            match spawn_book_window(&request.path) {
+                Ok(()) => {
+                    if request.close_current {
+                        event_loop.exit();
+                        return;
+                    }
                 }
                 Err(error) => {
-                    eprintln!("newepub: could not open {}: {error}", path.display());
+                    eprintln!(
+                        "newepub: could not open {}: {error}",
+                        request.path.display()
+                    );
                 }
             }
         }
@@ -326,6 +320,7 @@ struct ReaderDocument {
     find_pointer: Option<FindControl>,
     menu: MenuState,
     menu_pointer: Option<MenuControl>,
+    welcome_pointer: bool,
     history_back_id: Option<NodeId>,
     history_forward_id: Option<NodeId>,
     history_button_state: Option<(bool, String, bool, String)>,
@@ -337,6 +332,8 @@ struct ReaderDocument {
     notes: NotePopoverState,
     note_pointer: Option<NoteControl>,
     pending_note_click: Option<(NodeId, NodeId)>,
+    line_size: LineSizeDialogState,
+    line_pointer: Option<LineSizeControl>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -395,6 +392,24 @@ fn open_in_browser(target: &str) {
         return;
     }
     eprintln!("newepub: could not open external link in browser: {target}");
+}
+
+fn spawn_book_window(path: &Path) -> std::io::Result<()> {
+    let executable = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok());
+    let Some(executable) = executable else {
+        return Err(std::io::Error::other(
+            "cannot locate the Newepub executable",
+        ));
+    };
+    Command::new(executable)
+        .arg(path)
+        .env_remove("APPDIR")
+        .env_remove("APPIMAGE")
+        .env_remove("OWD")
+        .spawn()
+        .map(|_| ())
 }
 
 fn dynamic_attr(name: &str) -> QualName {
@@ -509,10 +524,13 @@ impl ReaderDocument {
         let positions = PositionStore::load();
         let settings = SettingsStore::load();
         let restore_scroll_y = Some(positions.scroll_y(&position_key));
+        line_size::apply_line_length(&mut inner, settings.line_length());
         let search = SearchState::new(&inner);
         let selection_menu = SelectionMenuState::new(&inner);
         let notes = NotePopoverState::new(&inner);
-        let menu = MenuState::new(&mut inner, settings.dark_mode());
+        let line_size = LineSizeDialogState::new(&inner);
+        let mut menu = MenuState::new(&mut inner, settings.dark_mode());
+        menu.set_recent_books(&mut inner, settings.recent_books());
         let initial_zoom = settings.zoom().clamp(MIN_ZOOM, MAX_ZOOM);
         inner.zoom_to(initial_zoom);
         let history_back_id = inner.get_element_by_id(menu::HISTORY_BACK_ID);
@@ -546,6 +564,7 @@ impl ReaderDocument {
             find_pointer: None,
             menu,
             menu_pointer: None,
+            welcome_pointer: false,
             history_back_id,
             history_forward_id,
             history_button_state: None,
@@ -557,7 +576,41 @@ impl ReaderDocument {
             notes,
             note_pointer: None,
             pending_note_click: None,
+            line_size,
+            line_pointer: None,
         }
+    }
+
+    fn apply_line_size_dialog(&mut self) {
+        let raw = self.line_size.read_value(&self.inner);
+        match line_size::parse_line_length(&raw) {
+            Ok(value) => {
+                line_size::apply_line_length(&mut self.inner, value);
+                if let Err(error) = self.settings.set_line_length(value) {
+                    eprintln!("newepub: could not save line length: {error:#}");
+                }
+                self.line_size.close(&mut self.inner);
+            }
+            Err(message) => self.line_size.show_error(&mut self.inner, &message),
+        }
+        self.request_redraw();
+    }
+
+    fn finish_line_pointer(&mut self, x: f64, y: f64) -> bool {
+        let Some(pressed) = self.line_pointer.take() else {
+            return false;
+        };
+        if line_size::control_at(&self.inner, x as f32, y as f32) == Some(pressed) {
+            match pressed {
+                LineSizeControl::Apply => self.apply_line_size_dialog(),
+                LineSizeControl::Cancel | LineSizeControl::Backdrop => {
+                    self.line_size.close(&mut self.inner);
+                    self.request_redraw();
+                }
+                LineSizeControl::Input | LineSizeControl::Dialog => {}
+            }
+        }
+        true
     }
 
     fn footnote_link_at(&self, x: f32, y: f32) -> Option<(NodeId, NodeId)> {
@@ -1105,6 +1158,21 @@ impl ReaderDocument {
     }
 
     fn handle_key(&mut self, key: &BlitzKeyEvent) -> bool {
+        if self.line_size.is_open() {
+            match &key.key {
+                Key::Named(NamedKey::Escape) => {
+                    self.line_size.close(&mut self.inner);
+                    self.request_redraw();
+                    return true;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    self.apply_line_size_dialog();
+                    return true;
+                }
+                _ => {}
+            }
+            return !self.line_size.input_is_focused(&self.inner);
+        }
         if self.menu.is_open() && matches!(&key.key, Key::Named(NamedKey::Escape)) {
             self.menu.close(&mut self.inner);
             self.request_redraw();
@@ -1190,11 +1258,47 @@ impl ReaderDocument {
 
     fn choose_and_queue_book(&mut self) {
         if let Some(path) = choose_epub_file() {
-            *PENDING_OPEN
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path);
-            self.request_redraw();
+            self.queue_open_book(path, true);
         }
+    }
+
+    fn queue_open_book(&self, path: PathBuf, close_current: bool) {
+        *PENDING_OPEN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PendingOpen {
+            path,
+            close_current,
+        });
+        self.request_redraw();
+    }
+
+    fn open_recent_book(&mut self, index: usize) {
+        let Some(path) = self.settings.recent_books().get(index).map(PathBuf::from) else {
+            return;
+        };
+        if let Err(error) = self.settings.add_recent_book(&path) {
+            eprintln!("newepub: could not save recent books: {error:#}");
+        }
+        let recent = self.settings.recent_books().to_vec();
+        self.menu.set_recent_books(&mut self.inner, &recent);
+        self.queue_open_book(path, false);
+    }
+
+    fn welcome_button_at(&self, x: f64, y: f64) -> bool {
+        let mut current = self.inner.element_from_point(x as f32, y as f32);
+        while let Some(node_id) = current {
+            let Some(node) = self.inner.get_node(node_id) else {
+                return false;
+            };
+            if node
+                .attr(blitz_dom::local_name!("id"))
+                .is_some_and(|id| id == "newepub-welcome-open")
+            {
+                return true;
+            }
+            current = node.parent;
+        }
+        false
     }
 
     fn toggle_dark_mode(&mut self) {
@@ -1275,6 +1379,14 @@ impl ReaderDocument {
                     self.menu.close(&mut self.inner);
                     self.choose_and_queue_book();
                 }
+                MenuControl::Recent => {
+                    let recent = self.settings.recent_books().to_vec();
+                    self.menu.toggle_recent(&mut self.inner, &recent);
+                }
+                MenuControl::RecentBook(index) => {
+                    self.menu.close(&mut self.inner);
+                    self.open_recent_book(index);
+                }
                 MenuControl::DarkMode => {
                     self.menu.close(&mut self.inner);
                     self.toggle_dark_mode();
@@ -1294,6 +1406,12 @@ impl ReaderDocument {
                 MenuControl::Fullscreen => {
                     self.menu.close(&mut self.inner);
                     self.toggle_fullscreen();
+                }
+                MenuControl::LineSize => {
+                    self.menu.close(&mut self.inner);
+                    self.stop_autoscroll();
+                    self.line_size
+                        .open(&mut self.inner, self.settings.line_length());
                 }
                 MenuControl::Find => {
                     self.menu.close(&mut self.inner);
@@ -1514,6 +1632,35 @@ impl Document for ReaderDocument {
             UiEventData::Wheel(wheel) if wheel.mods.contains(Modifiers::CONTROL) => {
                 self.handle_wheel_zoom(wheel)
             }
+            UiEventData::PointerDown(pointer) if self.line_size.is_open() => {
+                let control = if pointer.button == MouseEventButton::Main {
+                    line_size::control_at(&self.inner, pointer.client_x(), pointer.client_y())
+                } else {
+                    None
+                };
+                if control == Some(LineSizeControl::Input) {
+                    false
+                } else {
+                    if let Some(control) = control {
+                        self.line_pointer = Some(control);
+                    }
+                    true
+                }
+            }
+            UiEventData::PointerUp(pointer) if self.line_size.is_open() => {
+                if self.line_pointer.is_some() {
+                    self.finish_line_pointer(
+                        f64::from(pointer.client_x()),
+                        f64::from(pointer.client_y()),
+                    )
+                } else {
+                    false
+                }
+            }
+            UiEventData::PointerCancel(_) if self.line_size.is_open() => {
+                self.line_pointer = None;
+                true
+            }
             UiEventData::PointerDown(pointer) => {
                 let x = f64::from(pointer.client_x());
                 let y = f64::from(pointer.client_y());
@@ -1537,10 +1684,13 @@ impl Document for ReaderDocument {
                 } else {
                     None
                 };
+                let welcome_button =
+                    pointer.button == MouseEventButton::Main && self.welcome_button_at(x, y);
                 let on_ui = menu_control.is_some()
                     || find_control.is_some()
                     || selection_control.is_some()
                     || note_control.is_some()
+                    || welcome_button
                     || self.menu.is_open()
                     || self.search.is_history_open()
                     || self.selection_menu.is_open()
@@ -1587,6 +1737,10 @@ impl Document for ReaderDocument {
                 } else if pointer.button == MouseEventButton::Main && self.notes.is_open() {
                     self.notes.close(&mut self.inner);
                     self.request_redraw();
+                    true
+                } else if welcome_button {
+                    self.stop_autoscroll();
+                    self.welcome_pointer = true;
                     true
                 } else if pointer.button == MouseEventButton::Secondary {
                     if self.inner.has_text_selection() && self.inner.get_selected_text().is_some() {
@@ -1666,7 +1820,13 @@ impl Document for ReaderDocument {
                         pending_touch_tap = Some((tap.start_x, tap.start_y));
                     }
                 }
-                if self.menu_pointer.is_some() {
+                if self.welcome_pointer {
+                    self.welcome_pointer = false;
+                    if self.welcome_button_at(x, y) {
+                        self.choose_and_queue_book();
+                    }
+                    true
+                } else if self.menu_pointer.is_some() {
                     self.finish_menu_pointer(x, y)
                 } else if self.find_pointer.is_some() {
                     self.finish_find_pointer(x, y)
@@ -1700,6 +1860,9 @@ impl Document for ReaderDocument {
                     .is_some_and(|tap| tap.pointer_id == pointer.id)
                 {
                     self.touch_tap = None;
+                    true
+                } else if self.welcome_pointer {
+                    self.welcome_pointer = false;
                     true
                 } else if self.menu_pointer.take().is_some() {
                     true
@@ -1832,7 +1995,7 @@ impl Document for ReaderDocument {
 
 impl Drop for ReaderDocument {
     fn drop(&mut self) {
-        if self.restore_scroll_y.is_some() {
+        if self.restore_scroll_y.is_some() || self.position_key.is_empty() {
             return;
         }
         let scroll_y = self.inner.viewport_scroll().y;

@@ -4,7 +4,9 @@
 //! painting. Clicks and keyboard shortcuts are routed by the Rust host, which
 //! owns the popup visibility, dark-mode class, and zoom actions.
 
-use blitz_dom::{BaseDocument, NodeId, local_name, qual_name};
+use std::path::Path;
+
+use blitz_dom::{BaseDocument, LocalName, NodeId, QualName, local_name, ns, qual_name};
 
 pub const MENU_BAR_HEIGHT: f64 = 30.0;
 pub const MENU_BAR_ID: &str = "newepub-menubar";
@@ -15,6 +17,11 @@ pub const MENU_VIEW_POPUP_ID: &str = "newepub-menu-view-popup";
 pub const MENU_FILE_ID: &str = "newepub-menu-file";
 pub const MENU_FILE_POPUP_ID: &str = "newepub-menu-file-popup";
 pub const MENU_OPEN_ID: &str = "newepub-menu-open";
+pub const MENU_RECENT_ID: &str = "newepub-menu-recent";
+pub const MENU_RECENT_POPUP_ID: &str = "newepub-menu-recent-popup";
+pub const MENU_RECENT_EMPTY_ID: &str = "newepub-menu-recent-empty";
+pub const RECENT_BOOK_ID_PREFIX: &str = "newepub-recent-book-";
+pub const MAX_RECENT_BOOK_ITEMS: usize = 6;
 pub const MENU_EDIT_ID: &str = "newepub-menu-edit";
 pub const MENU_EDIT_POPUP_ID: &str = "newepub-menu-edit-popup";
 pub const MENU_DARK_ID: &str = "newepub-menu-dark";
@@ -24,6 +31,7 @@ pub const MENU_ZOOM_OUT_ID: &str = "newepub-menu-zoom-out";
 pub const MENU_ZOOM_RESET_ID: &str = "newepub-menu-zoom-reset";
 pub const MENU_FULLSCREEN_ID: &str = "newepub-menu-fullscreen";
 pub const MENU_FULLSCREEN_LABEL_ID: &str = "newepub-menu-fullscreen-label";
+pub const MENU_LINE_SIZE_ID: &str = "newepub-menu-line-size";
 pub const MENU_FIND_ID: &str = "newepub-menu-find";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,11 +44,14 @@ pub enum MenuControl {
     View,
     Popup,
     Open,
+    Recent,
+    RecentBook(usize),
     DarkMode,
     ZoomIn,
     ZoomOut,
     ZoomReset,
     Fullscreen,
+    LineSize,
     Find,
 }
 
@@ -56,6 +67,11 @@ pub struct MenuState {
     view_popup_id: Option<NodeId>,
     file_id: Option<NodeId>,
     file_popup_id: Option<NodeId>,
+    recent_id: Option<NodeId>,
+    recent_popup_id: Option<NodeId>,
+    recent_empty_id: Option<NodeId>,
+    recent_items: Vec<Option<NodeId>>,
+    recent_open: bool,
     edit_id: Option<NodeId>,
     edit_popup_id: Option<NodeId>,
     dark_label_id: Option<NodeId>,
@@ -72,6 +88,13 @@ impl MenuState {
             view_popup_id: doc.get_element_by_id(MENU_VIEW_POPUP_ID),
             file_id: doc.get_element_by_id(MENU_FILE_ID),
             file_popup_id: doc.get_element_by_id(MENU_FILE_POPUP_ID),
+            recent_id: doc.get_element_by_id(MENU_RECENT_ID),
+            recent_popup_id: doc.get_element_by_id(MENU_RECENT_POPUP_ID),
+            recent_empty_id: doc.get_element_by_id(MENU_RECENT_EMPTY_ID),
+            recent_items: (0..MAX_RECENT_BOOK_ITEMS)
+                .map(|index| doc.get_element_by_id(&format!("{RECENT_BOOK_ID_PREFIX}{index}")))
+                .collect(),
+            recent_open: false,
             edit_id: doc.get_element_by_id(MENU_EDIT_ID),
             edit_popup_id: doc.get_element_by_id(MENU_EDIT_POPUP_ID),
             dark_label_id: doc.get_element_by_id(MENU_DARK_LABEL_ID),
@@ -92,6 +115,58 @@ impl MenuState {
 
     pub fn is_dark(&self) -> bool {
         self.dark
+    }
+
+    #[cfg(test)]
+    pub fn is_recent_open(&self) -> bool {
+        self.recent_open
+    }
+
+    pub fn set_recent_books(&mut self, doc: &mut BaseDocument, books: &[String]) {
+        for (index, item) in self.recent_items.clone().into_iter().enumerate() {
+            let Some(item_id) = item else {
+                continue;
+            };
+            if let Some(path) = books.get(index) {
+                doc.set_style_property(item_id, "display", "block");
+                set_attribute(doc, item_id, "title", path);
+                set_element_text(doc, item_id, &recent_book_label(path));
+            } else {
+                doc.set_style_property(item_id, "display", "none");
+            }
+        }
+        if let Some(empty_id) = self.recent_empty_id {
+            doc.set_style_property(
+                empty_id,
+                "display",
+                if books.is_empty() { "block" } else { "none" },
+            );
+        }
+    }
+
+    pub fn toggle_recent(&mut self, doc: &mut BaseDocument, books: &[String]) {
+        if self.recent_open {
+            self.hide_recent(doc);
+            return;
+        }
+        self.set_recent_books(doc, books);
+        if let Some(popup_id) = self.recent_popup_id {
+            doc.set_style_property(popup_id, "display", "block");
+        }
+        if let Some(recent_id) = self.recent_id {
+            set_attribute(doc, recent_id, "aria-expanded", "true");
+        }
+        self.recent_open = true;
+    }
+
+    fn hide_recent(&mut self, doc: &mut BaseDocument) {
+        if let Some(popup_id) = self.recent_popup_id {
+            doc.set_style_property(popup_id, "display", "none");
+        }
+        if let Some(recent_id) = self.recent_id {
+            set_attribute(doc, recent_id, "aria-expanded", "false");
+        }
+        self.recent_open = false;
     }
 
     pub fn toggle_file(&mut self, doc: &mut BaseDocument) {
@@ -123,6 +198,9 @@ impl MenuState {
         let file_visible = open == Some(OpenMenu::File);
         let view_visible = open == Some(OpenMenu::View);
         let edit_visible = open == Some(OpenMenu::Edit);
+        if !file_visible {
+            self.hide_recent(doc);
+        }
         if let Some(popup_id) = self.file_popup_id {
             doc.set_style_property(
                 popup_id,
@@ -260,6 +338,44 @@ impl MenuState {
     }
 }
 
+fn set_attribute(doc: &mut BaseDocument, id: NodeId, name: &str, value: &str) {
+    let mut mutations = doc.mutate();
+    mutations.set_attribute(id, QualName::new(None, ns!(), LocalName::from(name)), value);
+    mutations.flush();
+}
+
+fn set_element_text(doc: &mut BaseDocument, id: NodeId, text: &str) {
+    let existing = doc
+        .get_node(id)
+        .and_then(|node| node.children.first().copied())
+        .filter(|child| doc.get_node(*child).is_some_and(|node| node.is_text_node()));
+    let mut mutations = doc.mutate();
+    if let Some(text_id) = existing {
+        mutations.set_node_text(text_id, text);
+    } else {
+        let text_id = mutations.create_text_node(text);
+        mutations.replace_children(id, &[text_id]);
+    }
+    mutations.flush();
+}
+
+fn recent_book_label(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn parse_recent_book_control(id: &str) -> Option<MenuControl> {
+    let index = id
+        .strip_prefix(RECENT_BOOK_ID_PREFIX)?
+        .parse::<usize>()
+        .ok()?;
+    (index < MAX_RECENT_BOOK_ITEMS).then_some(MenuControl::RecentBook(index))
+}
+
 pub fn control_at(doc: &BaseDocument, x: f32, y: f32) -> Option<MenuControl> {
     let mut current = doc.element_from_point(x, y);
     while let Some(node_id) = current {
@@ -271,15 +387,17 @@ pub fn control_at(doc: &BaseDocument, x: f32, y: f32) -> Option<MenuControl> {
                 MENU_FILE_ID => Some(MenuControl::File),
                 MENU_EDIT_ID => Some(MenuControl::Edit),
                 MENU_VIEW_ID => Some(MenuControl::View),
-                MENU_FILE_POPUP_ID | MENU_VIEW_POPUP_ID | MENU_EDIT_POPUP_ID => {
-                    Some(MenuControl::Popup)
-                }
+                MENU_FILE_POPUP_ID | MENU_RECENT_POPUP_ID | MENU_VIEW_POPUP_ID
+                | MENU_EDIT_POPUP_ID => Some(MenuControl::Popup),
                 MENU_OPEN_ID => Some(MenuControl::Open),
+                MENU_RECENT_ID => Some(MenuControl::Recent),
+                id if id.starts_with(RECENT_BOOK_ID_PREFIX) => parse_recent_book_control(id),
                 MENU_DARK_ID => Some(MenuControl::DarkMode),
                 MENU_ZOOM_IN_ID => Some(MenuControl::ZoomIn),
                 MENU_ZOOM_OUT_ID => Some(MenuControl::ZoomOut),
                 MENU_ZOOM_RESET_ID => Some(MenuControl::ZoomReset),
                 MENU_FULLSCREEN_ID => Some(MenuControl::Fullscreen),
+                MENU_LINE_SIZE_ID => Some(MenuControl::LineSize),
                 MENU_FIND_ID => Some(MenuControl::Find),
                 MENU_BAR_ID => Some(MenuControl::Bar),
                 _ => None,
@@ -307,6 +425,16 @@ mod tests {
                     <button id="newepub-menu-file" aria-expanded="false">File</button>
                     <div id="newepub-menu-file-popup" style="display:none">
                         <button id="newepub-menu-open">Open</button>
+                        <button id="newepub-menu-recent" aria-haspopup="true" aria-expanded="false">Recent</button>
+                    </div>
+                    <div id="newepub-menu-recent-popup" style="display:none">
+                        <button id="newepub-recent-book-0" style="display:none"></button>
+                        <button id="newepub-recent-book-1" style="display:none"></button>
+                        <button id="newepub-recent-book-2" style="display:none"></button>
+                        <button id="newepub-recent-book-3" style="display:none"></button>
+                        <button id="newepub-recent-book-4" style="display:none"></button>
+                        <button id="newepub-recent-book-5" style="display:none"></button>
+                        <div id="newepub-menu-recent-empty" role="menuitem" aria-disabled="true">No recent books</div>
                     </div>
                     <button id="newepub-menu-view" aria-expanded="false">View</button>
                     <div id="newepub-menu-view-popup" style="display:none">
@@ -401,6 +529,71 @@ mod tests {
 
         menu.close(&mut doc);
         assert!(!menu.is_open());
+    }
+
+    #[test]
+    fn lists_recent_books_and_toggles_the_submenu() {
+        let mut doc = document();
+        doc.resolve_at_time_origin();
+        let mut menu = MenuState::new(&mut doc, false);
+        menu.toggle_file(&mut doc);
+        let books = vec!["/tmp/a.epub".to_string(), "/tmp/shelf/b.epub".to_string()];
+        menu.set_recent_books(&mut doc, &books);
+        menu.toggle_recent(&mut doc, &books);
+        doc.resolve_at_time_origin();
+
+        assert!(menu.is_recent_open());
+        let popup = doc.get_element_by_id(MENU_RECENT_POPUP_ID).unwrap();
+        assert_eq!(doc.resolved_style_value(popup, "display"), "block");
+        let recent = doc.get_element_by_id(MENU_RECENT_ID).unwrap();
+        assert_eq!(
+            doc.get_node(recent)
+                .and_then(|node| node.attr(local_name!("aria-expanded"))),
+            Some("true")
+        );
+        let first = doc.get_element_by_id("newepub-recent-book-0").unwrap();
+        assert_eq!(doc.resolved_style_value(first, "display"), "block");
+        assert_eq!(
+            doc.get_node(first)
+                .map(|node| node.text_content())
+                .as_deref(),
+            Some("a.epub")
+        );
+        assert_eq!(
+            doc.get_node(first)
+                .and_then(|node| node.attr(local_name!("title"))),
+            Some("/tmp/a.epub")
+        );
+        let second = doc.get_element_by_id("newepub-recent-book-1").unwrap();
+        assert_eq!(
+            doc.get_node(second)
+                .map(|node| node.text_content())
+                .as_deref(),
+            Some("b.epub")
+        );
+        let third = doc.get_element_by_id("newepub-recent-book-2").unwrap();
+        assert_eq!(doc.resolved_style_value(third, "display"), "none");
+        let empty = doc.get_element_by_id(MENU_RECENT_EMPTY_ID).unwrap();
+        assert_eq!(doc.resolved_style_value(empty, "display"), "none");
+
+        menu.toggle_recent(&mut doc, &[]);
+        doc.resolve_at_time_origin();
+        assert!(!menu.is_recent_open());
+        assert_eq!(doc.resolved_style_value(popup, "display"), "none");
+        menu.toggle_recent(&mut doc, &[]);
+        doc.resolve_at_time_origin();
+        assert_eq!(doc.resolved_style_value(popup, "display"), "block");
+        assert_eq!(doc.resolved_style_value(empty, "display"), "block");
+        assert_eq!(doc.resolved_style_value(first, "display"), "none");
+
+        menu.toggle_view(&mut doc);
+        assert!(!menu.is_recent_open());
+        assert_eq!(
+            parse_recent_book_control("newepub-recent-book-5"),
+            Some(MenuControl::RecentBook(5))
+        );
+        assert_eq!(parse_recent_book_control("newepub-recent-book-6"), None);
+        assert_eq!(parse_recent_book_control("newepub-menu-recent"), None);
     }
 
     #[test]
