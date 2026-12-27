@@ -7,18 +7,23 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1"
-euclid = "0.22"
+anyrender_vello = "0.17.0"
+keyboard-types = "0.8"
+blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = ["system-fonts", "svg", "woff", "text-transform-icu", "scrollbars"] }
+blitz-html = { version = "=0.3.0-beta.8", default-features = false }
+blitz-paint = { version = "=0.3.0-beta.8", default-features = false, features = ["svg", "scrollbars"] }
+blitz-shell = { version = "=0.3.0-beta.8", default-features = false, features = ["winit"] }
+blitz-traits = { version = "=0.3.0-beta.8", default-features = false }
+data-url = "0.3"
 lol_html = "3.0.3"
 percent-encoding = "2"
 regex = "1"
 roxmltree = "0.21.3"
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-servo = { version = "=0.9.0", default-features = false, features = ["aws-lc-rs", "bundled", "harfrust", "js_jit"] }
 tempfile = "3"
 url = "2"
-winit = "0.30"
+winit = "=0.31.0-beta.5"
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.dev]

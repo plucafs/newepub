@@ -249,36 +249,70 @@ const CSP_META: &str = concat!(
 
 const READER_BASE_CSS: &str = r#"
 html {
-  scroll-padding-top: 58px;
+  padding-right: 12px !important;
 }
 section[data-newepub-chapter] {
   display: block;
 }
-/* Keep the first chapter clear of the fixed reader toolbar without changing
-   the book's own body padding. */
-section[data-newepub-chapter]:first-of-type {
-  padding-top: 46px !important;
+#newepub-scrollbar {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 2147483647;
+  width: 12px;
+  background: #eeeae2;
+  border-left: 1px solid rgba(36, 33, 28, 0.14);
+  pointer-events: none;
+}
+#newepub-scrollbar-thumb {
+  position: absolute;
+  top: 0;
+  left: 2px;
+  right: 2px;
+  height: 32px;
+  border-radius: 4px;
+  background: #9a9387;
+}
+#newepub-autoscroll-indicator {
+  display: none;
+  position: fixed;
+  width: 28px;
+  height: 28px;
+  margin-left: -14px;
+  margin-top: -14px;
+  border: 2px solid rgba(36, 33, 28, 0.55);
+  border-radius: 14px;
+  background: rgba(251, 250, 247, 0.88);
+  box-shadow: 0 2px 8px rgba(20, 18, 14, 0.24);
+  pointer-events: none;
+  z-index: 2147483646;
+}
+#newepub-autoscroll-dot {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  width: 4px;
+  height: 4px;
+  border-radius: 2px;
+  background: #5b544a;
 }
 "#;
+
+const SCROLLBAR_HTML: &str = concat!(
+    r#"<div id="newepub-scrollbar" data-newepub-ui="scrollbar" aria-hidden="true">"#,
+    r#"<div id="newepub-scrollbar-thumb"></div></div>"#,
+    r#"<div id="newepub-autoscroll-indicator" data-newepub-ui="autoscroll" aria-hidden="true">"#,
+    r#"<div id="newepub-autoscroll-dot"></div></div>"#,
+);
 
 /// Build one HTML page containing every spine document, and return its path.
 ///
 /// Chapter CSS is merged into the single page's head, resource URLs are made
 /// absolute so they resolve from the merged page, and each chapter is wrapped
-/// in its own section. The trusted reader script is injected at the end.
-pub fn write_single_page(
-    book_dir: &Path,
-    book: &Book,
-    config_json: &str,
-    reader_js: &str,
-) -> Result<PathBuf> {
-    if reader_js.to_ascii_lowercase().contains("</script") {
-        bail!("reader script contains a closing script tag");
-    }
-    if config_json.to_ascii_lowercase().contains("</script") {
-        bail!("reader configuration contains a closing script tag");
-    }
-
+/// in its own section. No scripts are included: Blitz renders the book as
+/// static HTML/CSS, and reader interactions are provided by the Rust host.
+pub fn write_single_page(book_dir: &Path, book: &Book) -> Result<PathBuf> {
     let mut merged_head = String::new();
     let mut merged_body = String::new();
     let mut seen_stylesheets = HashSet::new();
@@ -306,7 +340,7 @@ pub fn write_single_page(
     }
 
     let page = format!(
-        "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n{CSP_META}\n<title>{title}</title>\n{merged_head}\n<style data-newepub-reader-base=\"true\">{READER_BASE_CSS}</style>\n</head>\n<body data-newepub-book=\"true\">\n{merged_body}\n<script>window.READER_CONFIG = {config_json};</script>\n<script data-newepub-reader=\"true\">{reader_js}</script>\n</body>\n</html>\n",
+        "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n{CSP_META}\n<title>{title}</title>\n{merged_head}\n<style data-newepub-reader-base=\"true\">{READER_BASE_CSS}</style>\n</head>\n<body data-newepub-book=\"true\">\n{merged_body}\n{SCROLLBAR_HTML}\n</body>\n</html>\n",
         title = escape_html(&book.title),
     );
 
@@ -913,9 +947,7 @@ mod tests {
             .collect();
         assert_eq!(paths, ["OEBPS/Text/one.xhtml", "OEBPS/Text/two.xhtml"]);
 
-        let config = r#"{"bookTitle":"Test & Book","chapters":[{"sourceUrl":"file:///one.xhtml"},{"sourceUrl":"file:///two.xhtml"}]}"#;
-        let page_path =
-            write_single_page(&book_dir, &book, config, "window.__readerLoaded = true;").unwrap();
+        let page_path = write_single_page(&book_dir, &book).unwrap();
         let page = fs::read_to_string(page_path).unwrap();
 
         assert_eq!(page.matches("data-newepub-chapter=").count(), 2);
@@ -929,14 +961,16 @@ mod tests {
         assert!(page.contains("<h1>Two</h1>"));
         assert!(page.contains("Second chapter."));
         assert!(!page.contains("bad()"));
+        assert!(!page.contains("<script"));
         assert!(!page.contains("<script>bad"));
+        assert!(page.contains("id=\"newepub-scrollbar\""));
+        assert!(page.contains("id=\"newepub-scrollbar-thumb\""));
+        assert!(page.contains("id=\"newepub-autoscroll-indicator\""));
         assert_eq!(
             page.matches("href=\"file://").count(),
             1,
             "the shared stylesheet link must be deduplicated"
         );
-        assert!(page.contains("window.READER_CONFIG = {\"bookTitle\""));
-        assert!(page.contains("data-newepub-reader=\"true\">window.__readerLoaded = true;"));
-        assert!(page.contains("section[data-newepub-chapter]:first-of-type"));
+        assert!(page.contains("section[data-newepub-chapter]"));
     }
 }
