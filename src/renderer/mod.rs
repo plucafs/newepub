@@ -576,6 +576,7 @@ struct ReaderDocument {
     notes: NotePopoverState,
     note_pointer: Option<NoteControl>,
     pending_note_click: Option<(NodeId, NodeId)>,
+    fragment_click: Option<FragmentClick>,
     line_size: LineSizeDialogState,
     line_pointer: Option<LineSizeControl>,
 }
@@ -654,6 +655,35 @@ fn spawn_book_window(path: &Path) -> std::io::Result<()> {
         .env_remove("OWD")
         .spawn()
         .map(|_| ())
+}
+
+fn target_scroll_y(rect_y: f64, current_scroll_y: f64) -> f64 {
+    (rect_y + current_scroll_y - MENU_BAR_HEIGHT).max(0.0)
+}
+
+fn same_document_fragment_target(doc: &BaseDocument, href: &str) -> Option<NodeId> {
+    let trimmed = href.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = doc.base_url();
+    let url = Url::parse(trimmed).or_else(|_| base.join(trimmed)).ok()?;
+    let fragment = url.fragment()?.to_string();
+    if fragment.is_empty() || fragment.eq_ignore_ascii_case("top") {
+        return None;
+    }
+    let mut document_url = url;
+    document_url.set_fragment(None);
+    let mut base_url = base.clone();
+    base_url.set_fragment(None);
+    if document_url != base_url {
+        return None;
+    }
+    if let Some(node_id) = doc.get_element_by_id(&fragment) {
+        return Some(node_id);
+    }
+    let decoded = percent_decode_str(&fragment).decode_utf8_lossy();
+    doc.get_element_by_id(&decoded)
 }
 
 fn dynamic_attr(name: &str) -> QualName {
@@ -750,6 +780,13 @@ struct TouchTapState {
     interactive: bool,
 }
 
+struct FragmentClick {
+    pointer_id: BlitzPointerId,
+    target_id: NodeId,
+    start_x: f64,
+    start_y: f64,
+}
+
 impl ReaderDocument {
     fn new(
         mut inner: HtmlDocument,
@@ -821,6 +858,7 @@ impl ReaderDocument {
             notes,
             note_pointer: None,
             pending_note_click: None,
+            fragment_click: None,
             line_size,
             line_pointer: None,
         }
@@ -860,6 +898,85 @@ impl ReaderDocument {
 
     fn footnote_link_at(&self, x: f32, y: f32) -> Option<(NodeId, NodeId)> {
         notes::find_footnote_link(&self.inner, &self.chapter_urls, self.inner.base_url(), x, y)
+    }
+
+    fn same_page_fragment_target_at(&self, x: f32, y: f32) -> Option<NodeId> {
+        let mut current = self.inner.element_from_point(x, y);
+        while let Some(node_id) = current {
+            let node = self.inner.get_node(node_id)?;
+            if let Some(element) = node.element_data()
+                && element.name.local == blitz_dom::local_name!("a")
+                && let Some(href) = element.attr(blitz_dom::local_name!("href"))
+            {
+                return same_document_fragment_target(&self.inner, href);
+            }
+            current = node.parent;
+        }
+        None
+    }
+
+    fn update_fragment_click(&mut self, event: &UiEvent) -> Option<NodeId> {
+        match &event.data {
+            UiEventData::PointerDown(pointer) => {
+                let target = if pointer.button == MouseEventButton::Main {
+                    self.same_page_fragment_target_at(pointer.client_x(), pointer.client_y())
+                } else {
+                    None
+                };
+                self.fragment_click = target.map(|target_id| FragmentClick {
+                    pointer_id: pointer.id,
+                    target_id,
+                    start_x: f64::from(pointer.client_x()),
+                    start_y: f64::from(pointer.client_y()),
+                });
+                None
+            }
+            UiEventData::PointerMove(pointer) => {
+                if let Some(click) = &self.fragment_click
+                    && click.pointer_id == pointer.id
+                    && ((f64::from(pointer.client_x()) - click.start_x).abs() > 8.0
+                        || (f64::from(pointer.client_y()) - click.start_y).abs() > 8.0)
+                {
+                    self.fragment_click = None;
+                }
+                None
+            }
+            UiEventData::PointerUp(pointer) => {
+                let click = self.fragment_click.take()?;
+                if click.pointer_id == pointer.id
+                    && (f64::from(pointer.client_x()) - click.start_x).abs() <= 8.0
+                    && (f64::from(pointer.client_y()) - click.start_y).abs() <= 8.0
+                {
+                    Some(click.target_id)
+                } else {
+                    None
+                }
+            }
+            UiEventData::PointerCancel(pointer) => {
+                if self
+                    .fragment_click
+                    .as_ref()
+                    .is_some_and(|click| click.pointer_id == pointer.id)
+                {
+                    self.fragment_click = None;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn scroll_target_below_menu(&mut self, target_id: NodeId) -> bool {
+        let (current_x, target_y) = {
+            let doc: &BaseDocument = &self.inner;
+            let current = doc.viewport_scroll();
+            let Some(rect) = doc.get_client_bounding_rect(target_id) else {
+                return false;
+            };
+            (current.x, target_scroll_y(rect.y, current.y))
+        };
+        self.scroll_viewport_to(current_x, target_y);
+        true
     }
 
     fn finish_note_pointer(&mut self, x: f64, y: f64) -> bool {
@@ -1019,7 +1136,7 @@ impl ReaderDocument {
             let Some(rect) = doc.get_client_bounding_rect(target_id) else {
                 return false;
             };
-            (current.x, (rect.y + current.y - MENU_BAR_HEIGHT).max(0.0))
+            (current.x, target_scroll_y(rect.y, current.y))
         };
         self.scroll_viewport_to(current_x, target_y);
         let after = self.viewport_position();
@@ -2182,9 +2299,28 @@ impl Document for ReaderDocument {
             _ => false,
         };
 
-        if !handled {
-            let doc: &mut BaseDocument = &mut self.inner;
-            EventDriver::new(&mut *doc, NoopEventHandler).handle_ui_event(event);
+        if handled {
+            if matches!(
+                &event.data,
+                UiEventData::PointerDown(_) | UiEventData::PointerCancel(_)
+            ) {
+                self.fragment_click = None;
+            }
+        } else {
+            let fragment_target = self.update_fragment_click(&event);
+            let before_fragment_position = self.viewport_position();
+            {
+                let doc: &mut BaseDocument = &mut self.inner;
+                EventDriver::new(&mut *doc, NoopEventHandler).handle_ui_event(event);
+            }
+            if let Some(target_id) = fragment_target
+                && self.scroll_target_below_menu(target_id)
+            {
+                let after = self.viewport_position();
+                self.record_navigation(before_fragment_position, after);
+                self.persist_position_at(after.y);
+                self.update_scrollbar();
+            }
         }
 
         if !handled && let Some((x, y)) = pending_touch_tap {
@@ -2412,6 +2548,36 @@ mod tests {
         );
         assert_eq!(external_browser_url(&file), None);
         assert_eq!(external_browser_url(&script), None);
+    }
+
+    #[test]
+    fn same_page_fragment_targets_land_below_the_menu_bar() {
+        let doc = HtmlDocument::from_html(
+            r##"<!doctype html><html><body>
+                <a id="ref" href="#citation-1">1</a>
+                <p id="citation-1">Citation</p>
+            </body></html>"##,
+            DocumentConfig {
+                base_url: Some("file:///tmp/book/reader.html".to_string()),
+                ..Default::default()
+            },
+        );
+        let target = doc.get_element_by_id("citation-1").unwrap();
+        assert_eq!(
+            same_document_fragment_target(&doc, "#citation-1"),
+            Some(target)
+        );
+        assert_eq!(
+            same_document_fragment_target(&doc, "reader.html#citation-1"),
+            Some(target)
+        );
+        assert_eq!(same_document_fragment_target(&doc, "#missing"), None);
+        assert_eq!(
+            same_document_fragment_target(&doc, "chapter.xhtml#citation-1"),
+            None
+        );
+        assert_eq!(target_scroll_y(120.0, 500.0), 590.0);
+        assert_eq!(target_scroll_y(10.0, 0.0), 0.0);
     }
 
     #[test]
