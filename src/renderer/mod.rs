@@ -22,22 +22,31 @@ use blitz_html::HtmlDocument;
 use blitz_shell::{
     BlitzApplication, BlitzShellEvent, BlitzShellProxy, WindowConfig, create_default_event_loop,
 };
-use blitz_traits::events::{BlitzKeyEvent, MouseEventButton, UiEvent, UiEventData};
+use blitz_traits::events::{
+    BlitzKeyEvent, BlitzWheelEvent, MouseEventButton, UiEvent, UiEventData,
+};
 use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use blitz_traits::node_id::NodeId;
 use blitz_traits::time::Timestamp;
-use keyboard_types::{Key, Modifiers, NamedKey};
+use keyboard_types::{Code, Key, Modifiers, NamedKey};
 use percent_encoding::percent_decode_str;
 use url::Url;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ButtonSource, ElementState, MouseButton, WindowEvent};
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::{WindowAttributes, WindowId};
 
 use crate::positions::PositionStore;
 use crate::reader::Session;
+use crate::settings::SettingsStore;
+
+mod menu;
+mod search;
+
+use menu::{MENU_BAR_HEIGHT, MenuControl, MenuState};
+use search::{FindControl, SearchState};
 
 const INITIAL_WIDTH: f64 = 1120.0;
 const INITIAL_HEIGHT: f64 = 780.0;
@@ -47,6 +56,9 @@ const SCROLLBAR_WIDTH: f64 = 12.0;
 const MIN_THUMB_HEIGHT: f64 = 32.0;
 const AUTOSCROLL_DEADZONE: f64 = 4.0;
 const AUTOSCROLL_SPEED_PER_PIXEL: f64 = 1.8;
+const MIN_ZOOM: f32 = 0.5;
+const MAX_ZOOM: f32 = 3.0;
+const ZOOM_STEP: f32 = 0.1;
 
 /// Render a prepared session in a native Blitz window.
 pub fn run(session: Session) -> Result<()> {
@@ -57,6 +69,7 @@ pub fn run(session: Session) -> Result<()> {
     let (proxy, receiver) = BlitzShellProxy::new(event_loop.create_proxy());
     let mut application = BlitzApplication::new(proxy.clone(), receiver);
     let history_requests = Arc::new(Mutex::new(Vec::<isize>::new()));
+    let search_wakeup = Arc::new(Mutex::new(None::<Instant>));
 
     let pending_navigation = Arc::new(Mutex::new(Vec::<Url>::new()));
     let navigation_provider = Arc::new(ReaderNavigationProvider {
@@ -84,6 +97,7 @@ pub fn run(session: Session) -> Result<()> {
         chapter_urls,
         pending_navigation,
         Arc::clone(&history_requests),
+        Arc::clone(&search_wakeup),
     );
 
     let renderer = VelloWindowRenderer::new();
@@ -97,6 +111,7 @@ pub fn run(session: Session) -> Result<()> {
     let application = ReaderApplication {
         inner: application,
         history_requests,
+        search_wakeup,
     };
     event_loop
         .run_app(Box::new(application))
@@ -108,6 +123,7 @@ pub fn run(session: Session) -> Result<()> {
 struct ReaderApplication {
     inner: BlitzApplication<VelloWindowRenderer>,
     history_requests: Arc<Mutex<Vec<isize>>>,
+    search_wakeup: Arc<Mutex<Option<Instant>>>,
 }
 
 impl ApplicationHandler for ReaderApplication {
@@ -153,6 +169,19 @@ impl ApplicationHandler for ReaderApplication {
 
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
         self.inner.about_to_wait(event_loop);
+        let deadline = *self
+            .search_wakeup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(deadline) = deadline {
+            if Instant::now() >= deadline {
+                for view in self.inner.windows.values() {
+                    view.request_redraw();
+                }
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            }
+        }
     }
 }
 
@@ -167,11 +196,81 @@ struct ReaderDocument {
     positions: PositionStore,
     position_key: String,
     restore_scroll_y: Option<f64>,
+    pending_zoom_anchor: Option<f64>,
     chapter_urls: Vec<Url>,
     pending_navigation: Arc<Mutex<Vec<Url>>>,
     history_requests: Arc<Mutex<Vec<isize>>>,
+    search_wakeup: Arc<Mutex<Option<Instant>>>,
     history: Vec<ReadingPosition>,
     history_index: usize,
+    search: SearchState,
+    find_pointer: Option<FindControl>,
+    menu: MenuState,
+    menu_pointer: Option<MenuControl>,
+    settings: SettingsStore,
+    wheel_zoom_delta: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZoomAction {
+    In,
+    Out,
+    Reset,
+}
+
+fn zoom_action_for_key(key: &BlitzKeyEvent) -> Option<ZoomAction> {
+    if let Key::Named(named) = &key.key {
+        match named {
+            NamedKey::ZoomIn => return Some(ZoomAction::In),
+            NamedKey::ZoomOut => return Some(ZoomAction::Out),
+            _ => {}
+        }
+    }
+
+    let primary = key.modifiers.contains(Modifiers::CONTROL)
+        && !key
+            .modifiers
+            .intersects(Modifiers::ALT | Modifiers::META | Modifiers::ALT_GRAPH);
+    if !primary {
+        return None;
+    }
+
+    if let Key::Character(text) = &key.key {
+        match text.as_str() {
+            "+" | "=" => return Some(ZoomAction::In),
+            "-" | "_" => return Some(ZoomAction::Out),
+            "0" => return Some(ZoomAction::Reset),
+            _ => {}
+        }
+    }
+
+    match key.code {
+        Code::Equal | Code::NumpadAdd => Some(ZoomAction::In),
+        Code::Minus | Code::NumpadSubtract => Some(ZoomAction::Out),
+        Code::Digit0 | Code::Numpad0 => Some(ZoomAction::Reset),
+        _ => None,
+    }
+}
+
+fn zoom_target(current: f32, action: ZoomAction) -> f32 {
+    let next = match action {
+        ZoomAction::In => ((current + ZOOM_STEP) * 10.0).round() / 10.0,
+        ZoomAction::Out => ((current - ZOOM_STEP) * 10.0).round() / 10.0,
+        ZoomAction::Reset => 1.0,
+    };
+    next.clamp(MIN_ZOOM, MAX_ZOOM)
+}
+
+fn is_dark_mode_shortcut(key: &BlitzKeyEvent) -> bool {
+    let modifiers = key.modifiers;
+    let primary = modifiers.contains(Modifiers::CONTROL)
+        && modifiers.contains(Modifiers::SHIFT)
+        && !modifiers.intersects(Modifiers::ALT | Modifiers::META | Modifiers::ALT_GRAPH);
+    if !primary {
+        return false;
+    }
+    matches!(&key.key, Key::Character(text) if text.eq_ignore_ascii_case("d"))
+        || key.code == Code::KeyD
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -198,17 +297,21 @@ struct AutoscrollState {
 
 impl ReaderDocument {
     fn new(
-        inner: HtmlDocument,
+        mut inner: HtmlDocument,
         proxy: BlitzShellProxy,
         position_key: String,
         chapter_urls: Vec<Url>,
         pending_navigation: Arc<Mutex<Vec<Url>>>,
         history_requests: Arc<Mutex<Vec<isize>>>,
+        search_wakeup: Arc<Mutex<Option<Instant>>>,
     ) -> Self {
         let thumb_id = inner.get_element_by_id("newepub-scrollbar-thumb");
         let indicator_id = inner.get_element_by_id("newepub-autoscroll-indicator");
         let positions = PositionStore::load();
+        let settings = SettingsStore::load();
         let restore_scroll_y = Some(positions.scroll_y(&position_key));
+        let search = SearchState::new(&inner);
+        let menu = MenuState::new(&mut inner, settings.dark_mode());
         Self {
             inner,
             proxy,
@@ -220,11 +323,19 @@ impl ReaderDocument {
             positions,
             position_key,
             restore_scroll_y,
+            pending_zoom_anchor: None,
             chapter_urls,
             pending_navigation,
             history_requests,
+            search_wakeup,
             history: Vec::new(),
             history_index: 0,
+            search,
+            find_pointer: None,
+            menu,
+            menu_pointer: None,
+            settings,
+            wheel_zoom_delta: 0.0,
         }
     }
 
@@ -287,7 +398,7 @@ impl ReaderDocument {
             let Some(rect) = doc.get_client_bounding_rect(target_id) else {
                 return false;
             };
-            (current.x, (rect.y + current.y).max(0.0))
+            (current.x, (rect.y + current.y - MENU_BAR_HEIGHT).max(0.0))
         };
         self.scroll_viewport_to(current_x, target_y);
         let after = self.viewport_position();
@@ -454,7 +565,268 @@ impl ReaderDocument {
         )
     }
 
+    fn apply_zoom(&mut self, action: ZoomAction) {
+        let current = self.inner.viewport().zoom();
+        let next = zoom_target(current, action);
+        if (next - current).abs() < f32::EPSILON {
+            return;
+        }
+
+        if self.pending_zoom_anchor.is_none() {
+            let viewport_height = f64::from(self.inner.viewport().logical_size().1);
+            let scroll_y = self.inner.viewport_scroll().y;
+            self.pending_zoom_anchor = Some(scroll_y + viewport_height * 0.5);
+        }
+        let doc: &mut BaseDocument = &mut self.inner;
+        doc.zoom_to(next);
+        self.request_redraw();
+    }
+
+    fn apply_pending_zoom_scroll(&mut self) {
+        let Some(anchor) = self.pending_zoom_anchor.take() else {
+            return;
+        };
+        let viewport_height = f64::from(self.inner.viewport().logical_size().1);
+        let max_scroll = self.max_viewport_scroll().1;
+        let target = (anchor - viewport_height * 0.5).clamp(0.0, max_scroll);
+        let scroll_x = self.inner.viewport_scroll().x;
+        self.scroll_viewport_to(scroll_x, target);
+        self.update_scrollbar();
+    }
+
+    fn schedule_search_debounce(&mut self) {
+        let due = Instant::now() + search::SEARCH_DEBOUNCE;
+        *self
+            .search_wakeup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(due);
+        self.proxy.wake_up();
+    }
+
+    fn clear_search_debounce(&mut self) {
+        *self
+            .search_wakeup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    fn sync_search_input(&mut self) {
+        if self.search.sync_input(&self.inner) {
+            if self.search.has_pending() {
+                self.schedule_search_debounce();
+            } else {
+                self.clear_search_debounce();
+            }
+        }
+    }
+
+    fn apply_due_search(&mut self) {
+        if !self.search.has_pending() {
+            return;
+        }
+        let due = *self
+            .search_wakeup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if due.is_some_and(|due| Instant::now() >= due) {
+            self.search.flush_pending_query(&mut self.inner);
+            self.clear_search_debounce();
+        }
+    }
+
+    fn handle_key(&mut self, key: &BlitzKeyEvent) -> bool {
+        if self.menu.is_open() && matches!(&key.key, Key::Named(NamedKey::Escape)) {
+            self.menu.close(&mut self.inner);
+            self.request_redraw();
+            return true;
+        }
+
+        if is_dark_mode_shortcut(key) {
+            self.menu.close(&mut self.inner);
+            self.toggle_dark_mode();
+            return true;
+        }
+
+        let find_modifier = key
+            .modifiers
+            .intersects(Modifiers::CONTROL | Modifiers::META)
+            && !key.modifiers.contains(Modifiers::ALT);
+        let is_f = matches!(&key.key, Key::Character(text) if text.eq_ignore_ascii_case("f"))
+            || key.code == Code::KeyF;
+        if find_modifier && is_f {
+            self.menu.close(&mut self.inner);
+            self.stop_autoscroll();
+            self.search.open(&mut self.inner);
+            self.clear_search_debounce();
+            self.request_redraw();
+            return true;
+        }
+
+        if let Some(action) = zoom_action_for_key(key) {
+            self.menu.close(&mut self.inner);
+            self.apply_zoom(action);
+            return true;
+        }
+
+        if self.search.is_open() {
+            match &key.key {
+                Key::Named(NamedKey::Escape) => {
+                    self.search.close(&mut self.inner);
+                    self.clear_search_debounce();
+                    self.request_redraw();
+                    return true;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    let direction = if key.modifiers.contains(Modifiers::SHIFT) {
+                        -1
+                    } else {
+                        1
+                    };
+                    self.search.sync_input(&self.inner);
+                    self.search.step(&mut self.inner, direction);
+                    self.clear_search_debounce();
+                    self.request_redraw();
+                    return true;
+                }
+                _ => {}
+            }
+            if self.search.input_is_focused(&self.inner) {
+                return false;
+            }
+        }
+
+        self.handle_scroll_key(key)
+    }
+
+    fn toggle_dark_mode(&mut self) {
+        self.menu.toggle_dark(&mut self.inner);
+        if let Err(error) = self.settings.set_dark_mode(self.menu.is_dark()) {
+            eprintln!("newepub: could not save settings: {error:#}");
+        }
+        self.request_redraw();
+    }
+
+    fn handle_wheel_zoom(&mut self, wheel: &BlitzWheelEvent) -> bool {
+        let (_, delta_y) = wheel.delta.to_pixels(48.0);
+        if delta_y.is_finite() && delta_y != 0.0 {
+            if self.wheel_zoom_delta.signum() != delta_y.signum() {
+                self.wheel_zoom_delta = 0.0;
+            }
+            self.wheel_zoom_delta += delta_y;
+            const WHEEL_ZOOM_THRESHOLD: f64 = 36.0;
+            while self.wheel_zoom_delta.abs() >= WHEEL_ZOOM_THRESHOLD {
+                let action = if self.wheel_zoom_delta > 0.0 {
+                    ZoomAction::In
+                } else {
+                    ZoomAction::Out
+                };
+                self.wheel_zoom_delta -= self.wheel_zoom_delta.signum() * WHEEL_ZOOM_THRESHOLD;
+                self.menu.close(&mut self.inner);
+                self.apply_zoom(action);
+            }
+        }
+        true
+    }
+
+    fn handle_menu_pointer_down(&mut self, control: MenuControl) -> bool {
+        self.stop_autoscroll();
+        self.menu_pointer = Some(control);
+        true
+    }
+
+    fn finish_menu_pointer(&mut self, x: f64, y: f64) -> bool {
+        let Some(pressed) = self.menu_pointer.take() else {
+            return false;
+        };
+        if menu::control_at(&self.inner, x as f32, y as f32) == Some(pressed) {
+            match pressed {
+                MenuControl::Bar | MenuControl::Popup => {}
+                MenuControl::View => self.menu.toggle_view(&mut self.inner),
+                MenuControl::Edit => self.menu.toggle_edit(&mut self.inner),
+                MenuControl::DarkMode => {
+                    self.menu.close(&mut self.inner);
+                    self.toggle_dark_mode();
+                }
+                MenuControl::ZoomIn => {
+                    self.menu.close(&mut self.inner);
+                    self.apply_zoom(ZoomAction::In);
+                }
+                MenuControl::ZoomOut => {
+                    self.menu.close(&mut self.inner);
+                    self.apply_zoom(ZoomAction::Out);
+                }
+                MenuControl::ZoomReset => {
+                    self.menu.close(&mut self.inner);
+                    self.apply_zoom(ZoomAction::Reset);
+                }
+                MenuControl::Find => {
+                    self.menu.close(&mut self.inner);
+                    self.stop_autoscroll();
+                    self.search.open(&mut self.inner);
+                    self.clear_search_debounce();
+                }
+            }
+            self.request_redraw();
+        }
+        true
+    }
+
+    fn handle_find_pointer_down(&mut self, control: FindControl) -> bool {
+        match control {
+            FindControl::Input => {
+                self.stop_autoscroll();
+                false
+            }
+            FindControl::Bar => {
+                self.find_pointer = Some(FindControl::Bar);
+                true
+            }
+            other => {
+                self.find_pointer = Some(other);
+                true
+            }
+        }
+    }
+
+    fn finish_find_pointer(&mut self, x: f64, y: f64) -> bool {
+        let Some(pressed) = self.find_pointer.take() else {
+            return false;
+        };
+        if pressed != FindControl::Bar
+            && search::control_at(&self.inner, x as f32, y as f32) == Some(pressed)
+        {
+            match pressed {
+                FindControl::Prev => {
+                    self.search.sync_input(&self.inner);
+                    self.search.step(&mut self.inner, -1);
+                }
+                FindControl::Next => {
+                    self.search.sync_input(&self.inner);
+                    self.search.step(&mut self.inner, 1);
+                }
+                FindControl::Case => {
+                    self.search.sync_input(&self.inner);
+                    self.search.toggle_case(&mut self.inner);
+                }
+                FindControl::Word => {
+                    self.search.sync_input(&self.inner);
+                    self.search.toggle_word(&mut self.inner);
+                }
+                FindControl::Close => self.search.close(&mut self.inner),
+                _ => {}
+            }
+            self.clear_search_debounce();
+            self.request_redraw();
+        }
+        true
+    }
+
     fn handle_scroll_key(&mut self, key: &BlitzKeyEvent) -> bool {
+        if let Some(action) = zoom_action_for_key(key) {
+            self.apply_zoom(action);
+            return true;
+        }
+
         let alt = key.modifiers.contains(Modifiers::ALT);
         let Key::Named(named) = &key.key else {
             return false;
@@ -578,10 +950,34 @@ impl Document for ReaderDocument {
 
     fn handle_ui_event(&mut self, event: UiEvent) {
         let handled = match &event.data {
+            UiEventData::Wheel(wheel) if wheel.mods.contains(Modifiers::CONTROL) => {
+                self.handle_wheel_zoom(wheel)
+            }
             UiEventData::PointerDown(pointer) => {
                 let x = f64::from(pointer.client_x());
                 let y = f64::from(pointer.client_y());
-                if pointer.button == MouseEventButton::Auxiliary {
+                let menu_control = if pointer.button == MouseEventButton::Main {
+                    menu::control_at(&self.inner, pointer.client_x(), pointer.client_y())
+                } else {
+                    None
+                };
+                let find_control = if pointer.button == MouseEventButton::Main {
+                    search::control_at(&self.inner, pointer.client_x(), pointer.client_y())
+                } else {
+                    None
+                };
+                if let Some(control) = menu_control {
+                    self.handle_menu_pointer_down(control)
+                } else if pointer.button == MouseEventButton::Main
+                    && self.menu.is_open()
+                    && find_control.is_none()
+                {
+                    self.menu.close(&mut self.inner);
+                    self.request_redraw();
+                    true
+                } else if let Some(control) = find_control {
+                    self.handle_find_pointer_down(control)
+                } else if pointer.button == MouseEventButton::Auxiliary {
                     if self.autoscroll.is_some() {
                         self.stop_autoscroll();
                     } else {
@@ -611,8 +1007,14 @@ impl Document for ReaderDocument {
                     false
                 }
             }
-            UiEventData::PointerUp(_) => {
-                if self.autoscroll.is_some() {
+            UiEventData::PointerUp(pointer) => {
+                let x = f64::from(pointer.client_x());
+                let y = f64::from(pointer.client_y());
+                if self.menu_pointer.is_some() {
+                    self.finish_menu_pointer(x, y)
+                } else if self.find_pointer.is_some() {
+                    self.finish_find_pointer(x, y)
+                } else if self.autoscroll.is_some() {
                     // Releasing middle mouse keeps Firefox-style autoscroll active;
                     // any later click or Escape stops it.
                     true
@@ -624,7 +1026,11 @@ impl Document for ReaderDocument {
                 }
             }
             UiEventData::PointerCancel(_) => {
-                if self.scrollbar.drag_grab.take().is_some() {
+                if self.menu_pointer.take().is_some() {
+                    true
+                } else if self.find_pointer.take().is_some() {
+                    true
+                } else if self.scrollbar.drag_grab.take().is_some() {
                     true
                 } else if self.autoscroll.is_some() {
                     self.stop_autoscroll();
@@ -633,7 +1039,7 @@ impl Document for ReaderDocument {
                     false
                 }
             }
-            UiEventData::KeyDown(key) => self.handle_scroll_key(key),
+            UiEventData::KeyDown(key) => self.handle_key(key),
             _ => false,
         };
 
@@ -643,6 +1049,7 @@ impl Document for ReaderDocument {
         }
 
         self.flush_navigation();
+        self.sync_search_input();
         self.update_scrollbar();
     }
 
@@ -661,6 +1068,7 @@ impl Document for ReaderDocument {
             EventDriver::new(&mut *doc, NoopEventHandler).flush_pending_events();
         }
         let navigated = self.flush_navigation();
+        self.sync_search_input();
         if !navigated {
             let after_position = self.viewport_position();
             self.record_navigation(before_position, after_position);
@@ -670,6 +1078,8 @@ impl Document for ReaderDocument {
     }
 
     fn resolve_and_settle(&mut self, now: Timestamp, waker: Option<&Waker>) {
+        self.sync_search_input();
+        self.apply_due_search();
         let history_requests = {
             let mut queue = self
                 .history_requests
@@ -708,6 +1118,8 @@ impl Document for ReaderDocument {
             settle_passes += 1;
         }
 
+        self.apply_pending_zoom_scroll();
+
         if let Some(target) = self.restore_scroll_y.take() {
             let max_scroll = self.max_viewport_scroll().1;
             let target = target.clamp(0.0, max_scroll);
@@ -720,6 +1132,7 @@ impl Document for ReaderDocument {
                 self.history_index = 0;
             }
         }
+        self.search.scroll_to_active(&mut self.inner);
         self.update_scrollbar();
     }
 }
@@ -736,6 +1149,96 @@ impl Drop for ReaderDocument {
 
 struct ReaderNavigationProvider {
     pending: Arc<Mutex<Vec<Url>>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blitz_traits::events::KeyState;
+    use keyboard_types::Location;
+
+    fn key_event(key: Key, code: Code, modifiers: Modifiers) -> BlitzKeyEvent {
+        BlitzKeyEvent {
+            key,
+            code,
+            modifiers,
+            location: Location::Standard,
+            is_auto_repeating: false,
+            is_composing: false,
+            state: KeyState::Pressed,
+            text: None,
+        }
+    }
+
+    #[test]
+    fn recognizes_zoom_shortcuts() {
+        let ctrl = Modifiers::CONTROL;
+        let plus = key_event(
+            Key::Character("+".into()),
+            Code::Equal,
+            ctrl | Modifiers::SHIFT,
+        );
+        let equals = key_event(Key::Character("=".into()), Code::Equal, ctrl);
+        let minus = key_event(Key::Character("-".into()), Code::Minus, ctrl);
+        let reset = key_event(Key::Character("0".into()), Code::Digit0, ctrl);
+        let numpad = key_event(Key::Named(NamedKey::Unidentified), Code::NumpadAdd, ctrl);
+
+        assert_eq!(zoom_action_for_key(&plus), Some(ZoomAction::In));
+        assert_eq!(zoom_action_for_key(&equals), Some(ZoomAction::In));
+        assert_eq!(zoom_action_for_key(&minus), Some(ZoomAction::Out));
+        assert_eq!(zoom_action_for_key(&reset), Some(ZoomAction::Reset));
+        assert_eq!(zoom_action_for_key(&numpad), Some(ZoomAction::In));
+    }
+
+    #[test]
+    fn ignores_unmodified_and_modified_zoom_keys() {
+        let none = Modifiers::empty();
+        let plus = key_event(Key::Character("+".into()), Code::Equal, none);
+        let alt_plus = key_event(
+            Key::Character("+".into()),
+            Code::Equal,
+            Modifiers::CONTROL | Modifiers::ALT,
+        );
+        let ctrl_f = key_event(Key::Character("f".into()), Code::KeyF, Modifiers::CONTROL);
+
+        assert_eq!(zoom_action_for_key(&plus), None);
+        assert_eq!(zoom_action_for_key(&alt_plus), None);
+        assert_eq!(zoom_action_for_key(&ctrl_f), None);
+    }
+
+    #[test]
+    fn recognizes_dark_mode_shortcut() {
+        let shortcut = key_event(
+            Key::Character("d".into()),
+            Code::KeyD,
+            Modifiers::CONTROL | Modifiers::SHIFT,
+        );
+        let uppercase = key_event(
+            Key::Character("D".into()),
+            Code::KeyD,
+            Modifiers::CONTROL | Modifiers::SHIFT,
+        );
+        let ctrl_d = key_event(Key::Character("d".into()), Code::KeyD, Modifiers::CONTROL);
+        let alt = key_event(
+            Key::Character("d".into()),
+            Code::KeyD,
+            Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::ALT,
+        );
+
+        assert!(is_dark_mode_shortcut(&shortcut));
+        assert!(is_dark_mode_shortcut(&uppercase));
+        assert!(!is_dark_mode_shortcut(&ctrl_d));
+        assert!(!is_dark_mode_shortcut(&alt));
+    }
+
+    #[test]
+    fn zoom_steps_are_clamped_and_reset_to_one() {
+        assert!((zoom_target(1.0, ZoomAction::In) - 1.1).abs() < 1e-6);
+        assert!((zoom_target(1.0, ZoomAction::Out) - 0.9).abs() < 1e-6);
+        assert_eq!(zoom_target(MAX_ZOOM, ZoomAction::In), MAX_ZOOM);
+        assert_eq!(zoom_target(MIN_ZOOM, ZoomAction::Out), MIN_ZOOM);
+        assert_eq!(zoom_target(2.4, ZoomAction::Reset), 1.0);
+    }
 }
 
 impl NavigationProvider for ReaderNavigationProvider {

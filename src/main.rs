@@ -3,6 +3,7 @@ mod epub;
 mod positions;
 mod reader;
 mod renderer;
+mod settings;
 
 use std::path::PathBuf;
 

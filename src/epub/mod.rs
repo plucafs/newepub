@@ -256,6 +256,7 @@ body[data-newepub-book="true"] {
   max-width: 66ch !important;
   margin-left: auto !important;
   margin-right: auto !important;
+  padding-top: 46px !important;
   padding-left: 24px !important;
   padding-right: 24px !important;
 }
@@ -269,8 +270,8 @@ section[data-newepub-chapter] {
   bottom: 0;
   z-index: 2147483647;
   width: 12px;
-  background: #eeeae2;
-  border-left: 1px solid rgba(36, 33, 28, 0.14);
+  background: #e9e9e9;
+  border-left: 1px solid rgba(0, 0, 0, 0.14);
   pointer-events: none;
 }
 #newepub-scrollbar-thumb {
@@ -279,8 +280,7 @@ section[data-newepub-chapter] {
   left: 2px;
   right: 2px;
   height: 32px;
-  border-radius: 4px;
-  background: #9a9387;
+  background: #999999;
 }
 #newepub-autoscroll-indicator {
   display: none;
@@ -289,10 +289,9 @@ section[data-newepub-chapter] {
   height: 28px;
   margin-left: -14px;
   margin-top: -14px;
-  border: 2px solid rgba(36, 33, 28, 0.55);
-  border-radius: 14px;
-  background: rgba(251, 250, 247, 0.88);
-  box-shadow: 0 2px 8px rgba(20, 18, 14, 0.24);
+  border: 2px solid rgba(0, 0, 0, 0.55);
+  background: rgba(250, 250, 250, 0.88);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.24);
   pointer-events: none;
   z-index: 2147483646;
 }
@@ -302,9 +301,231 @@ section[data-newepub-chapter] {
   left: 10px;
   width: 4px;
   height: 4px;
-  border-radius: 2px;
-  background: #5b544a;
+  background: #595959;
 }
+#newepub-find-bar {
+  display: none;
+  position: fixed;
+  top: 40px;
+  right: 24px;
+  z-index: 2147483645;
+  align-items: center;
+  box-sizing: border-box;
+  height: 42px;
+  padding: 6px 7px 6px 11px;
+  border: 1px solid rgba(0, 0, 0, 0.18);
+  background: #fcfcfc;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.16), 0 1px 2px rgba(0, 0, 0, 0.08);
+  color: #242424;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 13px;
+  line-height: 1;
+}
+#newepub-find-input {
+  box-sizing: border-box;
+  width: 216px;
+  min-width: 0;
+  height: 28px;
+  margin: 0;
+  padding: 0 4px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: #242424;
+  font: inherit;
+  font-size: 13px;
+}
+#newepub-find-input::placeholder { color: #969696; }
+#newepub-find-count {
+  box-sizing: border-box;
+  min-width: 56px;
+  padding: 0 4px;
+  color: #757575;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  white-space: nowrap;
+}
+#newepub-find-bar button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 28px;
+  height: 28px;
+  margin: 0 1px;
+  padding: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #333333;
+  cursor: pointer;
+  font: 600 13px/1 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+#newepub-find-bar button:hover { background: rgba(0, 0, 0, 0.07); }
+#newepub-find-case, #newepub-find-word { width: 30px !important; }
+#newepub-find-case.is-active, #newepub-find-word.is-active {
+  border-color: #a8a8a8;
+  background: #e0e0e0;
+  color: #111111;
+}
+.newepub-find-sep {
+  display: inline-block;
+  width: 1px;
+  height: 18px;
+  margin: 0 4px;
+  background: rgba(0, 0, 0, 0.12);
+}
+.newepub-word-mark {
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 2px;
+}
+#newepub-menubar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 12px;
+  z-index: 2147483646;
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  height: 30px;
+  padding: 0 4px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.18);
+  background: #f2f2f2;
+  color: #1f1f1f;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 13px;
+  line-height: 1;
+  user-select: none;
+}
+#newepub-menubar button {
+  display: inline-flex;
+  align-items: center;
+  box-sizing: border-box;
+  height: 24px;
+  margin: 0 1px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+#newepub-menubar button:hover,
+#newepub-menubar button:focus-visible {
+  border-color: rgba(0, 0, 0, 0.16);
+  background: rgba(0, 0, 0, 0.07);
+  outline: none;
+}
+#newepub-menu-view-popup,
+#newepub-menu-edit-popup {
+  display: none;
+  position: absolute;
+  top: 27px;
+  left: 4px;
+  z-index: 2147483647;
+  min-width: 236px;
+  padding: 4px 0;
+  border: 1px solid rgba(0, 0, 0, 0.34);
+  background: #f7f7f7;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.24);
+}
+#newepub-menu-view-popup { left: 48px; min-width: 236px; }
+#newepub-menu-edit-popup { left: 4px; min-width: 210px; }
+#newepub-menu-view-popup button,
+#newepub-menu-edit-popup button {
+  display: flex;
+  width: 100%;
+  height: 25px;
+  justify-content: space-between;
+  margin: 0;
+  padding: 0 20px 0 14px;
+  border: 0;
+  background: transparent;
+  color: #1f1f1f;
+  text-align: left;
+}
+#newepub-menu-view-popup button:hover,
+#newepub-menu-edit-popup button:hover { background: rgba(0, 0, 0, 0.09); }
+#newepub-menu-dark.is-active { color: #111111; font-weight: 600; }
+.newepub-menu-shortcut {
+  margin-left: 28px;
+  color: #6f6f6f;
+  font-size: 12px;
+}
+.newepub-menu-sep {
+  display: block;
+  height: 1px;
+  margin: 4px 8px;
+  background: rgba(0, 0, 0, 0.16);
+}
+img[data-newepub-cover="true"] {
+  display: block !important;
+  box-sizing: border-box !important;
+  width: 420px !important;
+  max-width: 100% !important;
+  height: auto !important;
+  max-height: none !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+}
+html.newepub-dark,
+html.newepub-dark body[data-newepub-book="true"] {
+  background-color: #1c1c1c !important;
+  color: #d8d8d8 !important;
+}
+html.newepub-dark section[data-newepub-chapter] {
+  filter: invert(1) hue-rotate(180deg);
+}
+html.newepub-dark section[data-newepub-chapter] img,
+html.newepub-dark section[data-newepub-chapter] svg {
+  filter: invert(1) hue-rotate(180deg);
+}
+html.newepub-dark #newepub-menubar {
+  border-bottom-color: rgba(0, 0, 0, 0.8);
+  background: #2d2d2d;
+  color: #e6e6e6;
+}
+html.newepub-dark #newepub-menubar button:hover,
+html.newepub-dark #newepub-menubar button:focus-visible {
+  border-color: rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.1);
+}
+html.newepub-dark #newepub-menu-view-popup,
+html.newepub-dark #newepub-menu-edit-popup {
+  border-color: rgba(0, 0, 0, 0.8);
+  background: #303030;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.5);
+}
+html.newepub-dark #newepub-menu-view-popup button,
+html.newepub-dark #newepub-menu-edit-popup button { color: #e6e6e6; }
+html.newepub-dark #newepub-menu-view-popup button:hover,
+html.newepub-dark #newepub-menu-edit-popup button:hover { background: rgba(255, 255, 255, 0.1); }
+html.newepub-dark #newepub-menu-dark.is-active { color: #ffffff; }
+html.newepub-dark .newepub-menu-shortcut { color: #a0a0a0; }
+html.newepub-dark .newepub-menu-sep { background: rgba(255, 255, 255, 0.16); }
+html.newepub-dark #newepub-find-bar {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: #282828;
+  color: #e6e6e6;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.38);
+}
+html.newepub-dark #newepub-find-input { color: #e6e6e6; }
+html.newepub-dark #newepub-find-count { color: #a8a8a8; }
+html.newepub-dark #newepub-find-bar button { color: #e6e6e6; }
+html.newepub-dark #newepub-find-bar button:hover { background: rgba(255, 255, 255, 0.1); }
+html.newepub-dark #newepub-find-case.is-active,
+html.newepub-dark #newepub-find-word.is-active {
+  border-color: #888888;
+  background: #444444;
+  color: #ffffff;
+}
+html.newepub-dark #newepub-scrollbar {
+  border-left-color: rgba(255, 255, 255, 0.12);
+  background: #242424;
+}
+html.newepub-dark #newepub-scrollbar-thumb { background: #707070; }
 "#;
 
 const SCROLLBAR_HTML: &str = concat!(
@@ -312,6 +533,17 @@ const SCROLLBAR_HTML: &str = concat!(
     r#"<div id="newepub-scrollbar-thumb"></div></div>"#,
     r#"<div id="newepub-autoscroll-indicator" data-newepub-ui="autoscroll" aria-hidden="true">"#,
     r#"<div id="newepub-autoscroll-dot"></div></div>"#,
+    r#"<div id="newepub-find-bar" role="search" aria-label="Find in book">"#,
+    r#"<input id="newepub-find-input" type="text" placeholder="Find in book" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Find in book">"#,
+    r#"<span id="newepub-find-count" aria-live="polite"></span>"#,
+    r#"<button id="newepub-find-prev" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">&#8593;</button>"#,
+    r#"<button id="newepub-find-next" type="button" title="Next match (Enter)" aria-label="Next match">&#8595;</button>"#,
+    r#"<span class="newepub-find-sep" aria-hidden="true"></span>"#,
+    r#"<button id="newepub-find-case" class="newepub-find-toggle" type="button" title="Match case" aria-label="Match case" aria-pressed="false">Aa</button>"#,
+    r#"<button id="newepub-find-word" class="newepub-find-toggle" type="button" title="Whole words" aria-label="Whole words" aria-pressed="false"><span class="newepub-word-mark">Ab</span></button>"#,
+    r#"<span class="newepub-find-sep" aria-hidden="true"></span>"#,
+    r#"<button id="newepub-find-close" type="button" title="Close find bar (Esc)" aria-label="Close find bar">&#215;</button>"#,
+    r#"</div>"#,
 );
 
 /// Build one HTML page containing every spine document, and return its path.
@@ -324,6 +556,7 @@ pub fn write_single_page(book_dir: &Path, book: &Book) -> Result<PathBuf> {
     let mut merged_head = String::new();
     let mut merged_body = String::new();
     let mut seen_stylesheets = HashSet::new();
+    let mut cover_marked = false;
 
     for (index, chapter) in book.chapters.iter().enumerate() {
         let source_abs = book_dir.join(&chapter.source_path);
@@ -336,7 +569,7 @@ pub fn write_single_page(book_dir: &Path, book: &Book) -> Result<PathBuf> {
                 source_abs.display()
             )
         })?;
-        let prepared = prepare_chapter_html(&source, &base_url)
+        let prepared = prepare_chapter_html(&source, &base_url, Some(&mut cover_marked))
             .with_context(|| format!("preparing chapter {}", chapter.source_path.display()))?;
 
         merged_head.push_str(&filter_head(&prepared.head, &mut seen_stylesheets));
@@ -347,8 +580,24 @@ pub fn write_single_page(book_dir: &Path, book: &Book) -> Result<PathBuf> {
         merged_body.push_str("\n</section>\n");
     }
 
+    let menu_html = concat!(
+        r#"<div id="newepub-menubar" role="menubar">"#,
+        r#"<button id="newepub-menu-edit" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false">Edit</button>"#,
+        r#"<div id="newepub-menu-edit-popup" role="menu">"#,
+        r#"<button id="newepub-menu-find" type="button" role="menuitem"><span>Find in Book…</span><span class="newepub-menu-shortcut">Ctrl+F</span></button>"#,
+        r#"</div>"#,
+        r#"<button id="newepub-menu-view" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false">View</button>"#,
+        r#"<div id="newepub-menu-view-popup" role="menu">"#,
+        r#"<button id="newepub-menu-dark" type="button" role="menuitemcheckbox" aria-checked="false"><span id="newepub-menu-dark-label">Dark mode</span><span class="newepub-menu-shortcut">Ctrl+Shift+D</span></button>"#,
+        r#"<span class="newepub-menu-sep" aria-hidden="true"></span>"#,
+        r#"<button id="newepub-menu-zoom-in" type="button" role="menuitem"><span>Zoom in</span><span class="newepub-menu-shortcut">Ctrl++</span></button>"#,
+        r#"<button id="newepub-menu-zoom-out" type="button" role="menuitem"><span>Zoom out</span><span class="newepub-menu-shortcut">Ctrl+-</span></button>"#,
+        r#"<button id="newepub-menu-zoom-reset" type="button" role="menuitem"><span>Actual size</span><span class="newepub-menu-shortcut">Ctrl+0</span></button>"#,
+        r#"</div>"#,
+        r#"</div>"#
+    );
     let page = format!(
-        "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n{CSP_META}\n<title>{title}</title>\n{merged_head}\n<style data-newepub-reader-base=\"true\">{READER_BASE_CSS}</style>\n</head>\n<body data-newepub-book=\"true\">\n{merged_body}\n{SCROLLBAR_HTML}\n</body>\n</html>\n",
+        "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n{CSP_META}\n<title>{title}</title>\n{merged_head}\n<style data-newepub-reader-base=\"true\">{READER_BASE_CSS}</style>\n</head>\n<body data-newepub-book=\"true\">\n{merged_body}\n{menu_html}\n{SCROLLBAR_HTML}\n</body>\n</html>\n",
         title = escape_html(&book.title),
     );
 
@@ -440,7 +689,11 @@ fn chapter_section_open(index: usize, body_open: &str) -> String {
 
 /// Remove active content, make resource URLs absolute, and split a chapter
 /// into its head content and body content.
-fn prepare_chapter_html(source: &str, base_url: &Url) -> Result<PreparedChapter> {
+fn prepare_chapter_html(
+    source: &str,
+    base_url: &Url,
+    mut cover_marked: Option<&mut bool>,
+) -> Result<PreparedChapter> {
     let base = base_url.clone();
     let rewritten = rewrite_str(
         source,
@@ -453,6 +706,14 @@ fn prepare_chapter_html(source: &str, base_url: &Url) -> Result<PreparedChapter>
                 }
             ))
             .append_element_content_handler(element!("*", move |el| {
+                if el.tag_name().eq_ignore_ascii_case("img")
+                    && let Some(marked) = cover_marked.as_deref_mut()
+                    && !*marked
+                {
+                    *marked = true;
+                    let _ = el.set_attribute("data-newepub-cover", "true");
+                }
+
                 let attributes: Vec<(String, String)> = el
                     .attributes()
                     .iter()
@@ -821,11 +1082,12 @@ mod tests {
 <body class="dark" style="background-image:url(../images/body.png)">
 <p onclick="steal()" style="color:red">Safe text</p>
 <img src="../images/pic.png" alt=""/>
+<img src="../images/back.png" alt=""/>
 <a href="chapter-2.xhtml#ledger">next</a>
 <a href="#note">local</a>
 <script>steal()</script>
 </body></html>"##;
-        let prepared = prepare_chapter_html(source, &base).unwrap();
+        let prepared = prepare_chapter_html(source, &base, None).unwrap();
 
         assert!(!prepared.head.contains("evil.js"));
         assert!(!prepared.head.contains("example.com"));
@@ -921,7 +1183,7 @@ mod tests {
         zip.write_all(
             br#"<html xmlns="http://www.w3.org/1999/xhtml"><head>
 <link rel="stylesheet" href="../Styles/book.css"/></head>
-<body><h1>Two</h1><p>Second chapter.</p></body></html>"#,
+<body><h1>Two</h1><img src="../images/second.png" alt=""/><p>Second chapter.</p></body></html>"#,
         )
         .unwrap();
         zip.finish().unwrap();
@@ -977,6 +1239,23 @@ mod tests {
         assert!(page.contains("id=\"newepub-scrollbar\""));
         assert!(page.contains("id=\"newepub-scrollbar-thumb\""));
         assert!(page.contains("id=\"newepub-autoscroll-indicator\""));
+        assert!(page.contains("id=\"newepub-find-bar\""));
+        assert!(page.contains("id=\"newepub-find-input\""));
+        assert!(page.contains("id=\"newepub-menubar\""));
+        assert!(page.contains("id=\"newepub-menu-view\""));
+        assert!(page.contains("id=\"newepub-menu-edit\""));
+        assert!(page.contains("id=\"newepub-menu-edit-popup\""));
+        assert!(page.contains("id=\"newepub-menu-dark\""));
+        assert!(page.contains("id=\"newepub-menu-zoom-in\""));
+        assert!(page.contains("id=\"newepub-menu-zoom-out\""));
+        assert!(page.contains("id=\"newepub-menu-zoom-reset\""));
+        assert!(page.contains("id=\"newepub-menu-find\""));
+        assert!(page.contains("Ctrl+Shift+D"));
+        assert!(!page.contains("border-radius"));
+        let body = page.split("<body").nth(1).unwrap();
+        assert_eq!(body.matches("data-newepub-cover=\"true\"").count(), 1);
+        assert!(page.contains("width: 420px !important"));
+        assert!(page.contains("html.newepub-dark"));
         assert_eq!(
             page.matches("href=\"file://").count(),
             1,
