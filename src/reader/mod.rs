@@ -8,6 +8,7 @@ use tempfile::{Builder, TempDir};
 use url::Url;
 
 use crate::epub;
+use crate::settings::MAX_RECENT_BOOKS;
 
 /// A prepared reading session. Dropping it removes the temporary extraction and
 /// generated reading page.
@@ -20,7 +21,7 @@ pub struct Session {
     chapter_urls: Vec<String>,
 }
 
-const WELCOME_HTML: &str = r#"<!doctype html>
+const WELCOME_PAGE_START: &str = r#"<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
@@ -43,7 +44,8 @@ body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 18px;
+  gap: 16px;
+  width: min(560px, 86vw);
   text-align: center;
 }
 #newepub-welcome-text {
@@ -63,6 +65,81 @@ body {
   cursor: pointer;
 }
 #newepub-welcome-open:hover { background: #e4e4e4; }
+#newepub-welcome-recent {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  margin-top: 4px;
+  text-align: left;
+}
+#newepub-welcome-recent-title {
+  margin-bottom: 6px;
+  color: #666666;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+#newepub-welcome-recent-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 46vh;
+  overflow-y: auto;
+  border: 1px solid #d4d4d4;
+  background: #fafafa;
+}
+.newepub-welcome-recent-row {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid #e4e4e4;
+}
+#newepub-welcome-recent-list button {
+  height: 30px;
+  border: 0;
+  background: transparent;
+  color: #1f1f1f;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+#newepub-welcome-recent-list .newepub-welcome-recent-open {
+  display: block;
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0 12px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 14px;
+}
+#newepub-welcome-recent-list .newepub-welcome-recent-open:hover {
+  background: rgba(0, 0, 0, 0.06);
+}
+#newepub-welcome-recent-list .newepub-welcome-recent-delete {
+  display: block;
+  flex: 0 0 auto;
+  width: auto;
+  margin: 0 6px 0 0;
+  padding: 0 8px;
+  color: #9b2c2c;
+  font-size: 11px;
+}
+#newepub-welcome-recent-list .newepub-welcome-recent-delete:hover {
+  background: rgba(155, 44, 44, 0.12);
+  color: #7a1f1f;
+}
+#newepub-welcome-recent-list .newepub-welcome-recent-delete.is-confirming {
+  color: #b00020;
+  font-weight: 600;
+}
+#newepub-welcome-recent-empty {
+  display: none;
+  padding: 14px;
+  border: 1px dashed #cccccc;
+  color: #777777;
+  font-size: 13px;
+  text-align: center;
+}
 html.newepub-dark body {
   background: #1c1c1c;
   color: #d8d8d8;
@@ -73,16 +150,58 @@ html.newepub-dark #newepub-welcome-open {
   color: #e6e6e6;
 }
 html.newepub-dark #newepub-welcome-open:hover { background: #3a3a3a; }
+html.newepub-dark #newepub-welcome-recent-title { color: #a8a8a8; }
+html.newepub-dark #newepub-welcome-recent-list {
+  border-color: #444444;
+  background: #242424;
+}
+html.newepub-dark .newepub-welcome-recent-row { border-bottom-color: #393939; }
+html.newepub-dark #newepub-welcome-recent-list button { color: #e6e6e6; }
+html.newepub-dark #newepub-welcome-recent-list .newepub-welcome-recent-open:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+html.newepub-dark #newepub-welcome-recent-list .newepub-welcome-recent-delete {
+  color: #ff9b9b;
+}
+html.newepub-dark #newepub-welcome-recent-list .newepub-welcome-recent-delete:hover {
+  background: rgba(255, 100, 100, 0.16);
+  color: #ffc0c0;
+}
+html.newepub-dark #newepub-welcome-recent-list .newepub-welcome-recent-delete.is-confirming {
+  color: #ffd0d0;
+}
+html.newepub-dark #newepub-welcome-recent-empty {
+  border-color: #444444;
+  color: #999999;
+}
 </style>
 </head>
 <body>
 <div id="newepub-welcome">
   <p id="newepub-welcome-text">Open an EPUB</p>
   <button id="newepub-welcome-open" type="button">Open</button>
+  <div id="newepub-welcome-recent">
+    <div id="newepub-welcome-recent-title">Recent books</div>
+    <div id="newepub-welcome-recent-list">"#;
+
+const WELCOME_PAGE_END: &str = r#"</div>
+    <div id="newepub-welcome-recent-empty">No recent books yet</div>
+  </div>
 </div>
 </body>
 </html>
 "#;
+
+fn welcome_html() -> String {
+    let mut html = String::from(WELCOME_PAGE_START);
+    for index in 0..MAX_RECENT_BOOKS {
+        html.push_str(&format!(
+            r#"<div id="newepub-welcome-recent-row-{index}" class="newepub-welcome-recent-row" style="display:none"><button id="newepub-welcome-recent-book-{index}" class="newepub-welcome-recent-open" type="button"></button><button id="newepub-welcome-recent-delete-{index}" class="newepub-welcome-recent-delete" type="button" title="Remove from recent">Delete</button></div>"#
+        ));
+    }
+    html.push_str(WELCOME_PAGE_END);
+    html
+}
 
 impl Session {
     pub fn welcome() -> Result<Self> {
@@ -91,7 +210,7 @@ impl Session {
             .tempdir()
             .context("creating temporary reading directory")?;
         let page_path = temp.path().join("welcome.html");
-        fs::write(&page_path, WELCOME_HTML)
+        fs::write(&page_path, welcome_html())
             .with_context(|| format!("writing welcome page {}", page_path.display()))?;
         let entry_url = Url::from_file_path(&page_path)
             .map_err(|_| anyhow::anyhow!("cannot turn the welcome page into a file URL"))?;
@@ -175,6 +294,11 @@ mod tests {
         let page = fs::read_to_string(session.page_path()).unwrap();
         assert!(page.contains("Open an EPUB"));
         assert!(page.contains("id=\"newepub-welcome-open\""));
+        assert!(page.contains("id=\"newepub-welcome-recent-list\""));
+        assert!(page.contains("id=\"newepub-welcome-recent-empty\""));
+        assert!(page.contains("id=\"newepub-welcome-recent-row-0\""));
+        assert!(page.contains("id=\"newepub-welcome-recent-delete-29\""));
+        assert!(!page.contains("id=\"newepub-welcome-recent-row-30\""));
         assert!(page.contains("html.newepub-dark"));
     }
 }

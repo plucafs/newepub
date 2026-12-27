@@ -4,9 +4,9 @@
 //! painting. Clicks and keyboard shortcuts are routed by the Rust host, which
 //! owns the popup visibility, dark-mode class, and zoom actions.
 
-use std::path::Path;
+use blitz_dom::{BaseDocument, NodeId, local_name, qual_name};
 
-use blitz_dom::{BaseDocument, LocalName, NodeId, QualName, local_name, ns, qual_name};
+use super::recent::{RecentList, set_attribute};
 
 pub const MENU_BAR_HEIGHT: f64 = 30.0;
 pub const MENU_BAR_ID: &str = "newepub-menubar";
@@ -24,7 +24,6 @@ pub const RECENT_ROW_ID_PREFIX: &str = "newepub-recent-row-";
 pub const RECENT_BOOK_ID_PREFIX: &str = "newepub-recent-book-";
 pub const RECENT_DELETE_ID_PREFIX: &str = "newepub-recent-delete-";
 pub const MAX_RECENT_BOOK_ITEMS: usize = crate::settings::MAX_RECENT_BOOKS;
-const RECENT_LABEL_MAX_CHARS: usize = 40;
 pub const MENU_EDIT_ID: &str = "newepub-menu-edit";
 pub const MENU_EDIT_POPUP_ID: &str = "newepub-menu-edit-popup";
 pub const MENU_DARK_ID: &str = "newepub-menu-dark";
@@ -73,9 +72,7 @@ pub struct MenuState {
     file_popup_id: Option<NodeId>,
     recent_id: Option<NodeId>,
     recent_popup_id: Option<NodeId>,
-    recent_empty_id: Option<NodeId>,
-    recent_rows: Vec<Option<NodeId>>,
-    recent_items: Vec<Option<NodeId>>,
+    recent: RecentList,
     recent_open: bool,
     edit_id: Option<NodeId>,
     edit_popup_id: Option<NodeId>,
@@ -95,13 +92,14 @@ impl MenuState {
             file_popup_id: doc.get_element_by_id(MENU_FILE_POPUP_ID),
             recent_id: doc.get_element_by_id(MENU_RECENT_ID),
             recent_popup_id: doc.get_element_by_id(MENU_RECENT_POPUP_ID),
-            recent_empty_id: doc.get_element_by_id(MENU_RECENT_EMPTY_ID),
-            recent_rows: (0..MAX_RECENT_BOOK_ITEMS)
-                .map(|index| doc.get_element_by_id(&format!("{RECENT_ROW_ID_PREFIX}{index}")))
-                .collect(),
-            recent_items: (0..MAX_RECENT_BOOK_ITEMS)
-                .map(|index| doc.get_element_by_id(&format!("{RECENT_BOOK_ID_PREFIX}{index}")))
-                .collect(),
+            recent: RecentList::new(
+                doc,
+                RECENT_ROW_ID_PREFIX,
+                RECENT_BOOK_ID_PREFIX,
+                RECENT_DELETE_ID_PREFIX,
+                MENU_RECENT_EMPTY_ID,
+                "newepub-recent-delete",
+            ),
             recent_open: false,
             edit_id: doc.get_element_by_id(MENU_EDIT_ID),
             edit_popup_id: doc.get_element_by_id(MENU_EDIT_POPUP_ID),
@@ -131,34 +129,15 @@ impl MenuState {
     }
 
     pub fn set_recent_books(&mut self, doc: &mut BaseDocument, books: &[String]) {
-        for index in 0..MAX_RECENT_BOOK_ITEMS {
-            let row_id = self.recent_rows.get(index).copied().flatten();
-            let item_id = self.recent_items.get(index).copied().flatten();
-            if let Some(path) = books.get(index) {
-                if let Some(row_id) = row_id {
-                    doc.set_style_property(row_id, "display", "flex");
-                }
-                if let Some(item_id) = item_id {
-                    doc.set_style_property(item_id, "display", "block");
-                    set_attribute(doc, item_id, "title", path);
-                    set_element_text(doc, item_id, &recent_book_label(path));
-                }
-            } else {
-                if let Some(row_id) = row_id {
-                    doc.set_style_property(row_id, "display", "none");
-                }
-                if let Some(item_id) = item_id {
-                    doc.set_style_property(item_id, "display", "none");
-                }
-            }
-        }
-        if let Some(empty_id) = self.recent_empty_id {
-            doc.set_style_property(
-                empty_id,
-                "display",
-                if books.is_empty() { "block" } else { "none" },
-            );
-        }
+        self.recent.set_books(doc, books);
+    }
+
+    pub fn confirm_recent_delete(&mut self, doc: &mut BaseDocument, index: usize) -> bool {
+        self.recent.confirm_delete(doc, index)
+    }
+
+    pub fn reset_recent_delete_confirmation(&mut self, doc: &mut BaseDocument) {
+        self.recent.reset_delete_confirmation(doc);
     }
 
     pub fn toggle_recent(&mut self, doc: &mut BaseDocument, books: &[String]) {
@@ -177,6 +156,7 @@ impl MenuState {
     }
 
     fn hide_recent(&mut self, doc: &mut BaseDocument) {
+        self.recent.reset_delete_confirmation(doc);
         if let Some(popup_id) = self.recent_popup_id {
             doc.set_style_property(popup_id, "display", "none");
         }
@@ -355,42 +335,6 @@ impl MenuState {
     }
 }
 
-fn set_attribute(doc: &mut BaseDocument, id: NodeId, name: &str, value: &str) {
-    let mut mutations = doc.mutate();
-    mutations.set_attribute(id, QualName::new(None, ns!(), LocalName::from(name)), value);
-    mutations.flush();
-}
-
-fn set_element_text(doc: &mut BaseDocument, id: NodeId, text: &str) {
-    let existing = doc
-        .get_node(id)
-        .and_then(|node| node.children.first().copied())
-        .filter(|child| doc.get_node(*child).is_some_and(|node| node.is_text_node()));
-    let mut mutations = doc.mutate();
-    if let Some(text_id) = existing {
-        mutations.set_node_text(text_id, text);
-    } else {
-        let text_id = mutations.create_text_node(text);
-        mutations.replace_children(id, &[text_id]);
-    }
-    mutations.flush();
-}
-
-fn recent_book_label(path: &str) -> String {
-    let name = Path::new(path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| path.to_string());
-    if name.chars().count() <= RECENT_LABEL_MAX_CHARS {
-        return name;
-    }
-    let mut truncated: String = name.chars().take(RECENT_LABEL_MAX_CHARS - 1).collect();
-    truncated.push('…');
-    truncated
-}
-
 fn parse_recent_book_control(id: &str) -> Option<MenuControl> {
     let index = id
         .strip_prefix(RECENT_BOOK_ID_PREFIX)?
@@ -446,6 +390,7 @@ pub fn control_at(doc: &BaseDocument, x: f32, y: f32) -> Option<MenuControl> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::renderer::recent::recent_book_label;
     use blitz_dom::DocumentConfig;
     use blitz_html::HtmlDocument;
     use blitz_traits::shell::{ColorScheme, Viewport};
@@ -609,6 +554,36 @@ mod tests {
         let empty = doc.get_element_by_id(MENU_RECENT_EMPTY_ID).unwrap();
         assert_eq!(doc.resolved_style_value(empty, "display"), "none");
 
+        let delete = doc.get_element_by_id("newepub-recent-delete-0").unwrap();
+        let delete_label = |doc: &HtmlDocument| {
+            doc.get_node(delete)
+                .map(|node| node.text_content())
+                .unwrap_or_default()
+        };
+        assert_eq!(delete_label(&doc), "Delete");
+        assert!(!menu.confirm_recent_delete(&mut doc, 0));
+        assert_eq!(delete_label(&doc), "Confirm deletion");
+        assert!(menu.confirm_recent_delete(&mut doc, 0));
+        assert_eq!(delete_label(&doc), "Delete");
+
+        assert!(!menu.confirm_recent_delete(&mut doc, 1));
+        let second_delete = doc.get_element_by_id("newepub-recent-delete-1").unwrap();
+        assert_eq!(
+            doc.get_node(second_delete)
+                .map(|node| node.text_content())
+                .as_deref(),
+            Some("Confirm deletion")
+        );
+        menu.close(&mut doc);
+        assert_eq!(
+            doc.get_node(second_delete)
+                .map(|node| node.text_content())
+                .as_deref(),
+            Some("Delete")
+        );
+        menu.toggle_file(&mut doc);
+        menu.toggle_recent(&mut doc, &books);
+
         menu.toggle_recent(&mut doc, &[]);
         doc.resolve_at_time_origin();
         assert!(!menu.is_recent_open());
@@ -635,10 +610,10 @@ mod tests {
             parse_recent_delete_control("newepub-recent-delete-30"),
             None
         );
-        assert_eq!(
-            recent_book_label("/books/abcdefghijklmnopqrstuvwxyz0123456789abcdef.epub"),
-            "abcdefghijklmnopqrstuvwxyz0123456789abc…"
-        );
+        let long_book = format!("/books/{}.epub", "a".repeat(70));
+        let label = recent_book_label(&long_book);
+        assert_eq!(label.chars().count(), 66);
+        assert!(label.ends_with('…'));
     }
 
     #[test]

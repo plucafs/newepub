@@ -52,14 +52,17 @@ mod line_size;
 mod loading;
 mod menu;
 mod notes;
+mod recent;
 mod search;
 mod selection;
+mod welcome;
 
 use line_size::{LineSizeControl, LineSizeDialogState};
 use menu::{MENU_BAR_HEIGHT, MenuControl, MenuState};
 use notes::{NoteControl, NotePopoverState};
 use search::{FindControl, SearchState};
 use selection::{SelectionControl, SelectionMenuState};
+use welcome::{WelcomeControl, WelcomeState};
 
 const INITIAL_WIDTH: f64 = 1120.0;
 const INITIAL_HEIGHT: f64 = 780.0;
@@ -545,6 +548,7 @@ struct ReaderDocument {
     positions: PositionStore,
     position_key: String,
     restore_scroll_y: Option<f64>,
+    pending_initial_zoom: Option<f32>,
     pending_zoom_anchor: Option<f64>,
     chapter_urls: Vec<Url>,
     pending_navigation: Arc<Mutex<Vec<Url>>>,
@@ -563,7 +567,8 @@ struct ReaderDocument {
     find_pointer: Option<FindControl>,
     menu: MenuState,
     menu_pointer: Option<MenuControl>,
-    welcome_pointer: bool,
+    welcome: Option<WelcomeState>,
+    welcome_pointer: Option<WelcomeControl>,
     history_back_id: Option<NodeId>,
     history_forward_id: Option<NodeId>,
     history_button_state: Option<(bool, String, bool, String)>,
@@ -655,6 +660,22 @@ fn spawn_book_window(path: &Path) -> std::io::Result<()> {
         .env_remove("OWD")
         .spawn()
         .map(|_| ())
+}
+
+fn apply_pending_initial_zoom(doc: &mut BaseDocument, pending: &mut Option<f32>) {
+    let Some(zoom) = pending.take() else {
+        return;
+    };
+    if !zoom.is_finite() || zoom <= 0.0 {
+        return;
+    }
+    if (doc.viewport().zoom() - zoom).abs() > f32::EPSILON {
+        doc.zoom_to(zoom);
+    }
+}
+
+fn normalize_selection_query(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn target_scroll_y(rect_y: f64, current_scroll_y: f64) -> f64 {
@@ -805,15 +826,24 @@ impl ReaderDocument {
         let positions = PositionStore::load();
         let settings = SettingsStore::load();
         let restore_scroll_y = Some(positions.scroll_y(&position_key));
-        line_size::apply_line_length(&mut inner, settings.line_length());
         let search = SearchState::new(&inner);
         let selection_menu = SelectionMenuState::new(&inner);
         let notes = NotePopoverState::new(&inner);
         let line_size = LineSizeDialogState::new(&inner);
+        let mut welcome = WelcomeState::new(&inner);
+        if welcome.is_none() {
+            line_size::apply_line_length(&mut inner, settings.line_length());
+        }
         let mut menu = MenuState::new(&mut inner, settings.dark_mode());
         menu.set_recent_books(&mut inner, settings.recent_books());
-        let initial_zoom = settings.zoom().clamp(MIN_ZOOM, MAX_ZOOM);
-        inner.zoom_to(initial_zoom);
+        if let Some(welcome) = welcome.as_mut() {
+            welcome.set_recent_books(&mut inner, settings.recent_books());
+        }
+        let pending_initial_zoom = if position_key.is_empty() {
+            None
+        } else {
+            Some(settings.zoom().clamp(MIN_ZOOM, MAX_ZOOM))
+        };
         let history_back_id = inner.get_element_by_id(menu::HISTORY_BACK_ID);
         let history_forward_id = inner.get_element_by_id(menu::HISTORY_FORWARD_ID);
         Self {
@@ -827,6 +857,7 @@ impl ReaderDocument {
             positions,
             position_key,
             restore_scroll_y,
+            pending_initial_zoom,
             pending_zoom_anchor: None,
             chapter_urls,
             pending_navigation,
@@ -845,7 +876,8 @@ impl ReaderDocument {
             find_pointer: None,
             menu,
             menu_pointer: None,
-            welcome_pointer: false,
+            welcome,
+            welcome_pointer: None,
             history_back_id,
             history_forward_id,
             history_button_state: None,
@@ -1323,6 +1355,7 @@ impl ReaderDocument {
             return;
         }
 
+        self.pending_initial_zoom = None;
         if self.pending_zoom_anchor.is_none() {
             let viewport_height = f64::from(self.inner.viewport().logical_size().1);
             let scroll_y = self.inner.viewport_scroll().y;
@@ -1643,9 +1676,12 @@ impl ReaderDocument {
         self.request_redraw();
     }
 
-    fn refresh_recent_menu(&mut self) {
+    fn refresh_recent_views(&mut self) {
         let recent = self.settings.recent_books().to_vec();
         self.menu.set_recent_books(&mut self.inner, &recent);
+        if let Some(welcome) = self.welcome.as_mut() {
+            welcome.set_recent_books(&mut self.inner, &recent);
+        }
     }
 
     fn open_recent_book(&mut self, index: usize) -> bool {
@@ -1656,13 +1692,13 @@ impl ReaderDocument {
             if let Err(error) = self.settings.remove_recent_book(&path) {
                 eprintln!("newepub: could not save recent books: {error:#}");
             }
-            self.refresh_recent_menu();
+            self.refresh_recent_views();
             return false;
         }
         if let Err(error) = self.settings.add_recent_book(&path) {
             eprintln!("newepub: could not save recent books: {error:#}");
         }
-        self.refresh_recent_menu();
+        self.refresh_recent_views();
         self.queue_open_book(path, OpenDestination::ReplaceInWindow);
         true
     }
@@ -1674,24 +1710,19 @@ impl ReaderDocument {
         if let Err(error) = self.settings.remove_recent_book(&path) {
             eprintln!("newepub: could not save recent books: {error:#}");
         }
-        self.refresh_recent_menu();
+        self.refresh_recent_views();
     }
 
-    fn welcome_button_at(&self, x: f64, y: f64) -> bool {
-        let mut current = self.inner.element_from_point(x as f32, y as f32);
-        while let Some(node_id) = current {
-            let Some(node) = self.inner.get_node(node_id) else {
-                return false;
-            };
-            if node
-                .attr(blitz_dom::local_name!("id"))
-                .is_some_and(|id| id == "newepub-welcome-open")
-            {
-                return true;
-            }
-            current = node.parent;
-        }
-        false
+    fn welcome_control_at(&self, x: f32, y: f32) -> Option<WelcomeControl> {
+        self.welcome.as_ref()?;
+        welcome::control_at(&self.inner, x, y)
+    }
+
+    fn welcome_confirm_delete(&mut self, index: usize) -> bool {
+        let Some(welcome) = self.welcome.as_mut() else {
+            return false;
+        };
+        welcome.confirm_delete(&mut self.inner, index)
     }
 
     fn toggle_dark_mode(&mut self) {
@@ -1736,13 +1767,28 @@ impl ReaderDocument {
             return false;
         };
         if selection::control_at(&self.inner, x as f32, y as f32) == Some(pressed) {
-            if pressed == SelectionControl::Copy {
-                if let Some(text) = self.inner.get_selected_text()
-                    && !text.is_empty()
-                {
-                    self.proxy
-                        .send_event(BlitzShellEvent::SetClipboardText { text });
+            match pressed {
+                SelectionControl::Copy => {
+                    if let Some(text) = self.inner.get_selected_text()
+                        && !text.is_empty()
+                    {
+                        self.proxy
+                            .send_event(BlitzShellEvent::SetClipboardText { text });
+                    }
                 }
+                SelectionControl::FindText => {
+                    if let Some(text) = self.inner.get_selected_text() {
+                        let query = normalize_selection_query(&text);
+                        if !query.is_empty() {
+                            self.inner.clear_text_selection();
+                            self.search.open(&mut self.inner);
+                            self.search.apply_history_query(&mut self.inner, &query);
+                            self.clear_search_debounce();
+                            self.record_current_search();
+                        }
+                    }
+                }
+                SelectionControl::Menu => {}
             }
             self.selection_menu.close(&mut self.inner);
             self.request_redraw();
@@ -1756,7 +1802,9 @@ impl ReaderDocument {
         };
         if menu::control_at(&self.inner, x as f32, y as f32) == Some(pressed) {
             match pressed {
-                MenuControl::Bar | MenuControl::Popup => {}
+                MenuControl::Bar | MenuControl::Popup => {
+                    self.menu.reset_recent_delete_confirmation(&mut self.inner);
+                }
                 MenuControl::HistoryBack => {
                     self.menu.close(&mut self.inner);
                     self.travel_history(-1);
@@ -1782,7 +1830,9 @@ impl ReaderDocument {
                     }
                 }
                 MenuControl::RecentDelete(index) => {
-                    self.delete_recent_book(index);
+                    if self.menu.confirm_recent_delete(&mut self.inner, index) {
+                        self.delete_recent_book(index);
+                    }
                 }
                 MenuControl::DarkMode => {
                     self.menu.close(&mut self.inner);
@@ -2021,7 +2071,7 @@ impl ReaderDocument {
         if !self.settings.refresh_recent_books() {
             return;
         }
-        self.refresh_recent_menu();
+        self.refresh_recent_views();
         self.request_redraw();
     }
 }
@@ -2093,13 +2143,23 @@ impl Document for ReaderDocument {
                 } else {
                     None
                 };
-                let welcome_button =
-                    pointer.button == MouseEventButton::Main && self.welcome_button_at(x, y);
+                let welcome_control = if pointer.button == MouseEventButton::Main {
+                    self.welcome_control_at(pointer.client_x(), pointer.client_y())
+                } else {
+                    None
+                };
+                if self.welcome.is_some()
+                    && !matches!(welcome_control, Some(WelcomeControl::RecentDelete(_)))
+                    && let Some(welcome) = self.welcome.as_mut()
+                {
+                    welcome.reset_delete_confirmation(&mut self.inner);
+                }
                 let on_ui = menu_control.is_some()
                     || find_control.is_some()
                     || selection_control.is_some()
                     || note_control.is_some()
-                    || welcome_button
+                    || welcome_control.is_some()
+                    || self.welcome.is_some()
                     || self.menu.is_open()
                     || self.search.is_history_open()
                     || self.selection_menu.is_open()
@@ -2147,9 +2207,9 @@ impl Document for ReaderDocument {
                     self.notes.close(&mut self.inner);
                     self.request_redraw();
                     true
-                } else if welcome_button {
+                } else if let Some(control) = welcome_control {
                     self.stop_autoscroll();
-                    self.welcome_pointer = true;
+                    self.welcome_pointer = Some(control);
                     true
                 } else if pointer.button == MouseEventButton::Secondary {
                     if self.inner.has_text_selection() && self.inner.get_selected_text().is_some() {
@@ -2229,11 +2289,21 @@ impl Document for ReaderDocument {
                         pending_touch_tap = Some((tap.start_x, tap.start_y));
                     }
                 }
-                if self.welcome_pointer {
-                    self.welcome_pointer = false;
-                    if self.welcome_button_at(x, y) {
-                        self.choose_and_queue_book();
+                if let Some(pressed) = self.welcome_pointer.take() {
+                    if self.welcome_control_at(x as f32, y as f32) == Some(pressed) {
+                        match pressed {
+                            WelcomeControl::Open => self.choose_and_queue_book(),
+                            WelcomeControl::RecentBook(index) => {
+                                self.open_recent_book(index);
+                            }
+                            WelcomeControl::RecentDelete(index) => {
+                                if self.welcome_confirm_delete(index) {
+                                    self.delete_recent_book(index);
+                                }
+                            }
+                        }
                     }
+                    self.request_redraw();
                     true
                 } else if self.menu_pointer.is_some() {
                     self.finish_menu_pointer(x, y)
@@ -2270,8 +2340,7 @@ impl Document for ReaderDocument {
                 {
                     self.touch_tap = None;
                     true
-                } else if self.welcome_pointer {
-                    self.welcome_pointer = false;
+                } else if self.welcome_pointer.take().is_some() {
                     true
                 } else if self.menu_pointer.take().is_some() {
                     true
@@ -2356,6 +2425,7 @@ impl Document for ReaderDocument {
     }
 
     fn resolve_and_settle(&mut self, now: Timestamp, waker: Option<&Waker>) {
+        apply_pending_initial_zoom(&mut self.inner, &mut self.pending_initial_zoom);
         self.sync_recent_books_from_disk();
         self.apply_distraction_mode();
         self.apply_pinch_requests();
@@ -2548,6 +2618,40 @@ mod tests {
         );
         assert_eq!(external_browser_url(&file), None);
         assert_eq!(external_browser_url(&script), None);
+    }
+
+    #[test]
+    fn applies_saved_zoom_after_the_window_viewport_replaces_it() {
+        let mut doc = HtmlDocument::from_html(
+            "<!doctype html><html><body>Book</body></html>",
+            DocumentConfig {
+                viewport: Some(blitz_traits::shell::Viewport::new(
+                    800,
+                    600,
+                    1.0,
+                    blitz_traits::shell::ColorScheme::Light,
+                )),
+                ..Default::default()
+            },
+        );
+        doc.resolve_at_time_origin();
+        let mut pending = Some(1.4);
+        apply_pending_initial_zoom(&mut doc, &mut pending);
+        assert!((doc.viewport().zoom() - 1.4).abs() < f32::EPSILON);
+        assert!(pending.is_none());
+
+        doc.zoom_to(1.0);
+        apply_pending_initial_zoom(&mut doc, &mut pending);
+        assert!((doc.viewport().zoom() - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn normalizes_selection_text_for_find() {
+        assert_eq!(
+            normalize_selection_query("  first line\nsecond   word\t"),
+            "first line second word"
+        );
+        assert_eq!(normalize_selection_query("   "), "");
     }
 
     #[test]

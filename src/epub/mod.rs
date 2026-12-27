@@ -439,7 +439,7 @@ html[data-newepub-chrome-hidden="true"] #newepub-menubar {
   display: none;
   position: fixed;
   z-index: 2147483645;
-  min-width: 136px;
+  min-width: 156px;
   padding: 4px 0;
   border: 1px solid rgba(0, 0, 0, 0.22);
   background: #fcfcfc;
@@ -726,6 +726,10 @@ html[data-newepub-chrome-hidden="true"] #newepub-menubar {
   background: rgba(155, 44, 44, 0.12);
   color: #7a1f1f;
 }
+#newepub-menu-recent-popup .newepub-recent-delete.is-confirming {
+  color: #b00020;
+  font-weight: 600;
+}
 #newepub-menu-recent-empty {
   display: none;
   height: 25px;
@@ -822,6 +826,9 @@ html.newepub-dark #newepub-menu-recent-popup .newepub-recent-delete { color: #ff
 html.newepub-dark #newepub-menu-recent-popup .newepub-recent-delete:hover {
   background: rgba(255, 100, 100, 0.16);
   color: #ffc0c0;
+}
+html.newepub-dark #newepub-menu-recent-popup .newepub-recent-delete.is-confirming {
+  color: #ffd0d0;
 }
 html.newepub-dark #newepub-menu-recent-empty { color: #a0a0a0; }
 html.newepub-dark #newepub-menu-dark.is-active,
@@ -934,6 +941,7 @@ const SCROLLBAR_HTML: &str = concat!(
     r#"<div id="newepub-find-history-popup" role="menu" aria-label="Recent searches"></div>"#,
     r#"<div id="newepub-selection-menu" role="menu" aria-label="Text selection">"#,
     r#"<button id="newepub-selection-copy" type="button" role="menuitem">Copy</button>"#,
+    r#"<button id="newepub-selection-find" type="button" role="menuitem">Find this text</button>"#,
     r#"</div>"#,
     r#"<div id="newepub-note-popover" role="dialog" aria-label="Footnote">"#,
     r#"<div id="newepub-note-header"><span>Note</span><span id="newepub-note-actions">"#,
@@ -1676,6 +1684,7 @@ mod tests {
         assert!(page.contains("<svg viewBox=\"0 0 16 16\""));
         assert!(page.contains("id=\"newepub-selection-menu\""));
         assert!(page.contains("id=\"newepub-selection-copy\""));
+        assert!(page.contains("id=\"newepub-selection-find\""));
         assert!(page.contains("id=\"newepub-note-popover\""));
         assert!(page.contains("id=\"newepub-note-back\""));
         assert!(page.contains("id=\"newepub-menubar\""));

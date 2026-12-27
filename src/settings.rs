@@ -135,7 +135,7 @@ impl SettingsStore {
             return Ok(());
         }
         self.line_length = line_length;
-        self.save_preserving_disk_recent()
+        self.save_preserving_disk_globals()
     }
 
     pub fn set_zoom(&mut self, zoom: f32) -> Result<()> {
@@ -151,7 +151,7 @@ impl SettingsStore {
             return Ok(());
         }
         self.dark_mode = dark_mode;
-        self.save_preserving_disk_recent()
+        self.save_preserving_disk_globals()
     }
 
     pub fn recent_searches(&self) -> &[String] {
@@ -176,7 +176,7 @@ impl SettingsStore {
         recent_books.insert(0, key);
         recent_books.truncate(MAX_RECENT_BOOKS);
         self.recent_books = recent_books;
-        self.save()
+        self.save_recent_preserving_disk_zoom()
     }
 
     pub fn remove_recent_book(&mut self, path: &Path) -> Result<()> {
@@ -192,7 +192,7 @@ impl SettingsStore {
         if self.recent_books.len() == previous_len {
             return Ok(());
         }
-        self.save()
+        self.save_recent_preserving_disk_zoom()
     }
 
     pub fn add_recent_search(&mut self, query: &str) -> Result<()> {
@@ -210,21 +210,36 @@ impl SettingsStore {
         self.recent_searches.retain(|existing| existing != query);
         self.recent_searches.insert(0, query.to_string());
         self.recent_searches.truncate(MAX_RECENT_SEARCHES);
-        self.save_preserving_disk_recent()
+        self.save_preserving_disk_globals()
     }
 
-    fn save(&self) -> Result<()> {
-        self.save_with_recent(self.recent_books.clone())
+    fn disk_zoom(&self) -> Option<f32> {
+        Self::read_file(&self.path)
+            .map(|file| file.zoom)
+            .filter(|zoom| zoom.is_finite() && *zoom > 0.0)
     }
 
     fn save_preserving_disk_recent(&self) -> Result<()> {
         let recent_books = self
             .recent_books_from_disk()
             .unwrap_or_else(|| self.recent_books.clone());
-        self.save_with_recent(recent_books)
+        self.save_with_recent_and_zoom(recent_books, self.zoom)
     }
 
-    fn save_with_recent(&self, recent_books: Vec<String>) -> Result<()> {
+    fn save_preserving_disk_globals(&self) -> Result<()> {
+        let recent_books = self
+            .recent_books_from_disk()
+            .unwrap_or_else(|| self.recent_books.clone());
+        let zoom = self.disk_zoom().unwrap_or(self.zoom);
+        self.save_with_recent_and_zoom(recent_books, zoom)
+    }
+
+    fn save_recent_preserving_disk_zoom(&self) -> Result<()> {
+        let zoom = self.disk_zoom().unwrap_or(self.zoom);
+        self.save_with_recent_and_zoom(self.recent_books.clone(), zoom)
+    }
+
+    fn save_with_recent_and_zoom(&self, recent_books: Vec<String>, zoom: f32) -> Result<()> {
         let parent = self
             .path
             .parent()
@@ -235,7 +250,7 @@ impl SettingsStore {
             version: SETTINGS_VERSION,
             dark_mode: self.dark_mode,
             recent_searches: self.recent_searches.clone(),
-            zoom: self.zoom,
+            zoom,
             line_length: self.line_length,
             recent_books,
         };
@@ -348,6 +363,32 @@ mod tests {
     }
 
     #[test]
+    fn reopening_a_recent_book_moves_it_to_the_top() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config").join("settings.json");
+        let first = temp.path().join("first.epub");
+        let second = temp.path().join("second.epub");
+        fs::write(&first, b"epub").unwrap();
+        fs::write(&second, b"epub").unwrap();
+        let mut store = SettingsStore::load_from(path.clone());
+        store.add_recent_book(&first).unwrap();
+        store.add_recent_book(&second).unwrap();
+        store.add_recent_book(&first).unwrap();
+        let names: Vec<String> = SettingsStore::load_from(path)
+            .recent_books()
+            .iter()
+            .map(|path| {
+                Path::new(path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, ["first.epub", "second.epub"]);
+    }
+
+    #[test]
     fn removes_recent_books() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config").join("settings.json");
@@ -396,6 +437,7 @@ mod tests {
         let mut synced = SettingsStore::load_from(path.clone());
 
         window_a.add_recent_book(&first).unwrap();
+        window_a.set_zoom(1.4).unwrap();
         window_b.add_recent_book(&second).unwrap();
         assert_eq!(window_b.recent_books().len(), 2);
         assert!(window_b.recent_books()[1].ends_with("first.epub"));
@@ -403,6 +445,7 @@ mod tests {
         stale.set_dark_mode(true).unwrap();
         let reloaded = SettingsStore::load_from(path.clone());
         assert!(reloaded.dark_mode());
+        assert!((reloaded.zoom() - 1.4).abs() < 1e-6);
         assert_eq!(reloaded.recent_books().len(), 2);
 
         assert!(synced.refresh_recent_books());
