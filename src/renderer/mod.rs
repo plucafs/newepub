@@ -6,10 +6,11 @@ use std::rc::Rc;
 use anyhow::{Result, anyhow};
 use euclid::{Point2D, Scale};
 use servo::{
-    CSSPixel, Cursor, EventLoopWaker, InputEvent, KeyboardEvent, MouseButton, MouseButtonAction,
-    MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, RenderingContext, Servo,
-    ServoBuilder, WebView, WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent,
-    WheelMode, WindowRenderingContext,
+    CSSPixel, Cursor, EventLoopWaker, InputEvent, JSValue, JavaScriptEvaluationError,
+    KeyboardEvent, LoadStatus, MouseButton, MouseButtonAction, MouseButtonEvent,
+    MouseLeftViewportEvent, MouseMoveEvent, RenderingContext, Servo, ServoBuilder, WebView,
+    WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+    WindowRenderingContext,
 };
 use url::Url;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -18,12 +19,16 @@ use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::Window;
 
 /// Events sent back to the winit event loop from Servo.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum UserEvent {
     /// Servo needs its event loop pumped (network, timers, load events, …).
     Wake,
     /// Servo has a freshly painted frame ready.
     Redraw,
+    /// The page and all of its resources finished loading.
+    LoadComplete,
+    /// The optional startup self-test produced its JSON report.
+    SelfTestResult(String),
 }
 
 #[derive(Clone)]
@@ -55,13 +60,23 @@ impl WebViewDelegate for FrameDelegate {
     fn notify_new_frame_ready(&self, _webview: WebView) {
         let _ = self.proxy.send_event(UserEvent::Redraw);
     }
+
+    fn notify_load_status_changed(&self, _webview: WebView, status: LoadStatus) {
+        if status == LoadStatus::Complete {
+            let _ = self.proxy.send_event(UserEvent::LoadComplete);
+        }
+    }
 }
 
 /// Owns the Servo instance, its single WebView, and the window rendering context.
+///
+/// Field order is significant: Rust drops fields in declaration order, so the
+/// WebView and its rendering context are torn down before the engine and the
+/// native window they depend on.
 pub struct ServoHost {
-    servo: Servo,
     webview: WebView,
     rendering_context: Rc<WindowRenderingContext>,
+    servo: Servo,
     pointer: RefCell<Option<WebViewPoint>>,
 }
 
@@ -95,9 +110,9 @@ impl ServoHost {
             .build();
 
         Ok(Self {
-            servo,
             webview,
             rendering_context,
+            servo,
             pointer: RefCell::new(None),
         })
     }
@@ -177,6 +192,15 @@ impl ServoHost {
 
     pub fn keyboard(&self, event: KeyboardEvent) {
         self.webview.notify_input_event(InputEvent::Keyboard(event));
+    }
+
+    /// Evaluate a trusted host-side script in the page and return its result.
+    pub fn evaluate_javascript(
+        &self,
+        script: &str,
+        callback: impl FnOnce(Result<JSValue, JavaScriptEvaluationError>) + 'static,
+    ) {
+        self.webview.evaluate_javascript(script, callback);
     }
 }
 

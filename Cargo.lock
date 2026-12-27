@@ -3609,6 +3609,7 @@ dependencies = [
  "euclid",
  "lol_html",
  "percent-encoding",
+ "regex",
  "roxmltree",
  "rustls",
  "serde",

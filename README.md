@@ -1,12 +1,12 @@
 # Newepub
 
-A native Linux EPUB reader built around [Servo](https://servo.org): fast opening, faithful HTML/CSS rendering, and Firefox-style find.
+A native Linux EPUB reader built around [Servo](https://servo.org): fast opening, faithful HTML/CSS rendering, and Firefox-style find across a whole book in one continuous page.
 
 ```sh
 cargo run -- samples/lantern.epub
 ```
 
-The first build compiles Servo and takes a while. A release build is much faster at runtime:
+The first build compiles Servo and takes several minutes. A release build is faster at runtime:
 
 ```sh
 cargo run --release -- samples/lantern.epub
@@ -14,37 +14,38 @@ cargo run --release -- samples/lantern.epub
 
 ## What it does
 
-- Opens an EPUB passed on the command line, parses its container/package/spine, and shows the first reading-order chapter.
-- Renders every chapter with the original XHTML, CSS, fonts, images, and SVG through Servo.
-- Keeps each chapter in its own document inside one reader window, so book CSS cannot leak into other chapters or into the reader controls.
-- Navigates chapters with the toolbar, PageUp/PageDown, Home/End, or links inside the book.
-- Provides Firefox-style find with **Ctrl+F**:
-  - search as you type, with `N of M` results;
-  - Enter / Shift+Enter (or the arrow buttons) for next / previous;
-  - all matches highlighted, with the active match distinct;
+- Opens an EPUB passed on the command line, parses its container/package/spine, and merges every reading-order chapter into **one continuous reading page**.
+- Renders the book with the original XHTML, CSS, fonts, images, and SVG through Servo. Chapter content is not paginated into separate pages or frames.
+- Clicking **Ctrl+F** opens a Firefox-style find bar that searches the **entire book**:
+  - search as you type, with `N of M` results across all chapters;
+  - Enter moves to the next match; Shift+Enter moves to the previous match;
+  - all matches are highlighted, with the current match distinct;
   - match-case and whole-word toggles;
-  - wrap-around and automatic scrolling to the active match;
-  - Esc closes the bar and clears highlights.
+  - wraps around at the end and scrolls to the active match;
+  - Esc closes the bar and removes every highlight.
+- Toolbar previous/next buttons jump between chapters inside the same page; the chapter indicator follows your scroll position.
+- Cross-chapter links, footnote links, and fragment links move within the merged book. External links do not leave the reader.
 - Closes cleanly when the window is closed.
 
-## Scope
+## Scope and current limitations
 
-- Find currently searches the **current chapter**. Searching across all chapters is not implemented yet.
 - Bookmarks, fullscreen, reading-position persistence, a file picker, and a library view are not implemented.
 - DRM-encrypted books are not supported.
 - IME composition is not wired up yet, so composed text entry (for example CJK input) is limited.
 - Only `linear="yes"` spine items are part of the reading order.
+- Merging chapters into one page means global `body` rules apply to the whole book. A chapter's `body` class/style/dir/lang are copied onto its chapter section, so class rules such as `.dark` work, but selectors written specifically as `body.dark h1` will not match that section. Rewriting all CSS selectors would risk changing the book's styling more than it preserves.
+- Servo 0.9's `Range.getClientRects()` returns whole text-node boxes for partial text ranges, so highlights wrap matches in layout-neutral custom inline elements rather than using selection overlay rectangles. The wrappers are removed and text nodes normalized when the search changes or closes.
 
 ## Safety model
 
 EPUB files are untrusted input. On opening a book, Newepub:
 
 1. Extracts the archive into a unique temporary directory without allowing path traversal.
-2. Removes `<script>`, `<iframe>`, frames, applets, inline event handlers, and `javascript:`/`vbscript:` attribute values from every chapter.
-3. Serves sanitized copies of chapters mixed with the book's original stylesheets, images, fonts, and other assets.
-4. Adds a Content-Security-Policy that permits only local stylesheets/images/fonts and the reader's own injected bridge script. Network fetches, frames, objects, and form submissions are blocked.
+2. Removes `<script>`, `<iframe>`, frames, applets, meta-refresh, inline event handlers, and `javascript:`/`vbscript:` attribute values from every chapter.
+3. Makes resource URLs absolute while merging the chapters, so stylesheets, fonts, images, and other assets still resolve after moving content into one page.
+4. Adds a Content-Security-Policy that permits only local stylesheets/images/fonts and the reader's own inline script. Network fetches, frames, objects, and form submissions are blocked.
 
-The bridge is the only script that runs inside a chapter. It draws find highlights in an overlay instead of changing the book's DOM or layout, and it forwards cross-chapter link clicks to the reader shell. The temporary directory is removed when the app exits.
+No script from the EPUB runs. The only script in the book page is Newepub's own reader script; it draws the toolbar and find bar in a shadow root, highlights search matches, and routes links. The temporary directory is removed when the app exits.
 
 ## Layout
 
@@ -52,28 +53,25 @@ The bridge is the only script that runs inside a chapter. It draws find highligh
 src/
   main.rs          CLI entry point and process exit
   app/             winit window, Servo event dispatch, keyboard/mouse translation
-  renderer/        Servo embedding (one window, one WebView)
-  reader/          Reader session, local shell assets, per-book configuration
-  epub/            ZIP extraction, package/spine parsing, chapter sanitizing
+  renderer/        Servo embedding (one window, one WebView, no framework)
+  reader/          Reading session, generated page, reader script inclusion
+  epub/            ZIP extraction, package/spine parsing, single-page merging
 ui/
-  index.html       Reader toolbar / content frame / find bar
-  reader.css       Reader chrome styling
-  reader.js        Chapter navigation, find state, chapter bridge handling
-  bridge.js        Injected chapter script: DOM text search and link bridge
+  reader.js        Toolbar, chapter navigation, whole-book find, highlights, links
 samples/
   lantern.epub     Small three-chapter sample book for manual testing
 ```
 
-## How rendering works
+## How the single page works
 
-The reader UI is a local HTML page loaded into Servo. A single `<iframe>` fills the reading area and loads the current chapter's sanitized HTML from disk. Original relative resource URLs still resolve because the sanitized copy sits beside the original XHTML file.
+The Rust host extracts the EPUB and generates one `reader.html`:
 
-The UI page and chapter document communicate with `postMessage`:
+- all chapter `<link>` stylesheets and `<style>` blocks are merged into the page head (shared stylesheet links are deduplicated);
+- each chapter body becomes a `<section data-newepub-chapter="N">` in reading order, carrying the original body's class/style/dir/lang hooks;
+- relative resources become absolute `file://` URLs;
+- the book title, chapter list, and the reader script are embedded at the end of the page.
 
-- chapter → UI: `ready`, cross-document `link`, `find-result`, `open-find`;
-- UI → chapter: `find`, `find-step`, `find-clear`, `focus`.
-
-Find text comes from the rendered chapter DOM, skips non-visible content, collapses HTML whitespace, and matches across inline elements. Highlight rectangles are measured from DOM `Range`s and painted in an overlay, so searching does not invalidate layouts or interfere with the book's own styling.
+The reader script then runs directly in that page. There is no iframe and no message bridge, so find operates on the same DOM the reader sees and covers the whole book. Highlights are wrapped matches with inline `!important` styles, and wrapping is constrained within each block container so it cannot disturb page layout across paragraphs.
 
 ## Development
 
@@ -83,4 +81,12 @@ cargo test
 cargo clippy --all-targets
 ```
 
-Servo embedding uses `servo = 0.9.0` and `winit = 0.30`. On Linux the application needs the usual window-system/GL libraries used by winit and Servo; it does not use GTK, Qt, or WebKit.
+A small in-window self-test exercises the real Servo page end to end: Ctrl+F, live input, Enter / Shift+Enter advancement, highlight wrappers, cross-chapter search and scrolling, zero results, and Escape cleanup. It prints a JSON report and exits:
+
+```sh
+NEWEPUB_SELFTEST=1 cargo run -- samples/lantern.epub
+```
+
+It requires a working window backend but needs no mouse or screenshot tooling.
+
+Servo embedding uses `servo = 0.9.0` with `winit = 0.30`. On Linux the application needs the usual window-system/GL libraries used by winit and Servo; it does not use GTK, Qt, or WebKit.

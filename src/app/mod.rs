@@ -54,12 +54,19 @@ struct App {
 }
 
 struct Running {
-    window: Arc<Window>,
+    // Field order matters: the WebView must be released before the window.
     host: ServoHost,
+    window: Arc<Window>,
     _session: Session,
+    proxy: EventLoopProxy<UserEvent>,
+    selftest_pending: bool,
     modifiers: ModifiersState,
     last_cursor: Option<CursorIcon>,
 }
+
+const SELFTEST_SCRIPT: &str = r#"window.__newepubSelfTest
+  ? window.__newepubSelfTest.run()
+  : JSON.stringify({ ok: false, error: "self-test API missing" })"#;
 
 impl Running {
     fn update_cursor(&mut self) {
@@ -86,11 +93,14 @@ impl ApplicationHandler<UserEvent> for App {
             .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
 
         match start_reader(event_loop, &self.proxy, &session, attributes) {
-            Ok(running) => {
+            Ok((window, host)) => {
+                let selftest_pending = session.test_mode();
                 let running = Running {
-                    window: running.0,
-                    host: running.1,
+                    host,
+                    window,
                     _session: session,
+                    proxy: self.proxy.clone(),
+                    selftest_pending,
                     modifiers: ModifiersState::empty(),
                     last_cursor: None,
                 };
@@ -105,12 +115,38 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: UserEvent) {
-        if let Some(state) = &mut self.running {
-            state.host.spin();
-            state.update_cursor();
-            state.window.request_redraw();
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        let Some(state) = &mut self.running else {
+            return;
+        };
+
+        if let UserEvent::SelfTestResult(report) = event {
+            println!("{report}");
+            event_loop.exit();
+            return;
         }
+
+        state.host.spin();
+
+        if matches!(event, UserEvent::LoadComplete) && state.selftest_pending {
+            state.selftest_pending = false;
+            let proxy = state.proxy.clone();
+            state.host.evaluate_javascript(SELFTEST_SCRIPT, move |result| {
+                let report = match result {
+                    Ok(servo::JSValue::String(report)) => report,
+                    Ok(other) => format!(
+                        "{{\"ok\":false,\"error\":\"unexpected self-test result: {other:?}\"}}"
+                    ),
+                    Err(error) => {
+                        format!("{{\"ok\":false,\"error\":\"self-test evaluation failed: {error:?}\"}}")
+                    }
+                };
+                let _ = proxy.send_event(UserEvent::SelfTestResult(report));
+            });
+        }
+
+        state.update_cursor();
+        state.window.request_redraw();
     }
 
     fn window_event(
