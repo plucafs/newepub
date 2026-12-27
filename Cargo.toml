@@ -14,6 +14,7 @@ blitz-html = { version = "=0.3.0-beta.8", default-features = false }
 blitz-paint = { version = "=0.3.0-beta.8", default-features = false, features = ["svg", "scrollbars"] }
 blitz-shell = { version = "=0.3.0-beta.8", default-features = false, features = ["winit"] }
 blitz-traits = { version = "=0.3.0-beta.8", default-features = false }
+unicode-segmentation = "1"
 data-url = "0.3"
 lol_html = "3.0.3"
 percent-encoding = "2"
@@ -51,6 +52,9 @@ auto_link_exclude_list = [
     "libgbm.so*",
     "libvulkan.so*",
 ]
+
+[patch.crates-io]
+blitz-paint = { path = "vendor/blitz-paint" }
 
 [profile.dev]
 # Servo and its dependencies are very slow without optimisation; optimise them

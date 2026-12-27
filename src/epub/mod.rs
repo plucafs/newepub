@@ -255,6 +255,7 @@ html {
 }
 body[data-newepub-book="true"] {
   box-sizing: content-box !important;
+  cursor: text;
   margin-left: auto !important;
   margin-right: auto !important;
   padding-top: 46px !important;

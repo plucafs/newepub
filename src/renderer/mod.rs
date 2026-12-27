@@ -28,7 +28,8 @@ use blitz_shell::{
     create_default_event_loop,
 };
 use blitz_traits::events::{
-    BlitzKeyEvent, BlitzPointerId, BlitzWheelEvent, MouseEventButton, UiEvent, UiEventData,
+    BlitzKeyEvent, BlitzPointerId, BlitzWheelEvent, MouseEventButton, MouseEventButtons, UiEvent,
+    UiEventData,
 };
 use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
@@ -55,6 +56,7 @@ mod notes;
 mod recent;
 mod search;
 mod selection;
+mod text_selection;
 mod welcome;
 
 use line_size::{LineSizeControl, LineSizeDialogState};
@@ -62,6 +64,7 @@ use menu::{MENU_BAR_HEIGHT, MenuControl, MenuState};
 use notes::{NoteControl, NotePopoverState};
 use search::{FindControl, SearchState};
 use selection::{SelectionControl, SelectionMenuState};
+use text_selection::TextSelectionState;
 use welcome::{WelcomeControl, WelcomeState};
 
 const INITIAL_WIDTH: f64 = 1120.0;
@@ -94,6 +97,7 @@ static PENDING_OPEN: Mutex<Option<PendingOpen>> = Mutex::new(None);
 struct ReaderChannels {
     history_requests: Arc<Mutex<Vec<isize>>>,
     search_wakeup: Arc<Mutex<Option<Instant>>>,
+    selection_tick: Arc<Mutex<Option<Instant>>>,
     distraction_mode: Arc<AtomicBool>,
     pinch_requests: Arc<Mutex<Vec<f64>>>,
     fullscreen_requests: Arc<Mutex<Vec<bool>>>,
@@ -104,6 +108,7 @@ impl ReaderChannels {
         Self {
             history_requests: Arc::new(Mutex::new(Vec::new())),
             search_wakeup: Arc::new(Mutex::new(None)),
+            selection_tick: Arc::new(Mutex::new(None)),
             distraction_mode: Arc::new(AtomicBool::new(false)),
             pinch_requests: Arc::new(Mutex::new(Vec::new())),
             fullscreen_requests: Arc::new(Mutex::new(Vec::new())),
@@ -188,6 +193,7 @@ fn build_reader_document(
         pending_navigation,
         Arc::clone(&channels.history_requests),
         Arc::clone(&channels.search_wakeup),
+        Arc::clone(&channels.selection_tick),
         Arc::clone(&channels.distraction_mode),
         Arc::clone(&channels.pinch_requests),
         Arc::clone(&channels.fullscreen_requests),
@@ -319,6 +325,11 @@ impl ReaderApplication {
         *self
             .channels
             .search_wakeup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .channels
+            .selection_tick
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.channels
@@ -533,6 +544,25 @@ impl ApplicationHandler for ReaderApplication {
                 next_wakeup = deadline;
             }
         }
+        let selection_deadline = *self
+            .channels
+            .selection_tick
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(deadline) = selection_deadline {
+            if now >= deadline {
+                *self
+                    .channels
+                    .selection_tick
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                for view in self.inner.windows.values() {
+                    view.request_redraw();
+                }
+            } else if deadline < next_wakeup {
+                next_wakeup = deadline;
+            }
+        }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next_wakeup));
     }
 }
@@ -554,6 +584,7 @@ struct ReaderDocument {
     pending_navigation: Arc<Mutex<Vec<Url>>>,
     history_requests: Arc<Mutex<Vec<isize>>>,
     search_wakeup: Arc<Mutex<Option<Instant>>>,
+    selection_tick: Arc<Mutex<Option<Instant>>>,
     distraction_mode: Arc<AtomicBool>,
     distraction_applied: bool,
     chrome_visible: bool,
@@ -582,6 +613,8 @@ struct ReaderDocument {
     note_pointer: Option<NoteControl>,
     pending_note_click: Option<(NodeId, NodeId)>,
     fragment_click: Option<FragmentClick>,
+    text_selection: TextSelectionState,
+    last_selection_scroll_tick: Instant,
     line_size: LineSizeDialogState,
     line_pointer: Option<LineSizeControl>,
 }
@@ -817,6 +850,7 @@ impl ReaderDocument {
         pending_navigation: Arc<Mutex<Vec<Url>>>,
         history_requests: Arc<Mutex<Vec<isize>>>,
         search_wakeup: Arc<Mutex<Option<Instant>>>,
+        selection_tick: Arc<Mutex<Option<Instant>>>,
         distraction_mode: Arc<AtomicBool>,
         pinch_requests: Arc<Mutex<Vec<f64>>>,
         fullscreen_requests: Arc<Mutex<Vec<bool>>>,
@@ -863,6 +897,7 @@ impl ReaderDocument {
             pending_navigation,
             history_requests,
             search_wakeup,
+            selection_tick,
             distraction_mode,
             distraction_applied: false,
             chrome_visible: true,
@@ -891,6 +926,8 @@ impl ReaderDocument {
             note_pointer: None,
             pending_note_click: None,
             fragment_click: None,
+            text_selection: TextSelectionState::default(),
+            last_selection_scroll_tick: Instant::now(),
             line_size,
             line_pointer: None,
         }
@@ -1606,10 +1643,35 @@ impl ReaderDocument {
             return true;
         }
 
-        let find_modifier = key
+        let text_input_focused = self.search.is_open() && self.search.input_is_focused(&self.inner);
+        let primary_modifier = key
             .modifiers
             .intersects(Modifiers::CONTROL | Modifiers::META)
             && !key.modifiers.contains(Modifiers::ALT);
+        let is_c = matches!(&key.key, Key::Character(text) if text.eq_ignore_ascii_case("c"))
+            || key.code == Code::KeyC;
+        if primary_modifier && is_c && !text_input_focused && self.copy_selection() {
+            return true;
+        }
+        let is_a = matches!(&key.key, Key::Character(text) if text.eq_ignore_ascii_case("a"))
+            || key.code == Code::KeyA;
+        if primary_modifier && is_a && !text_input_focused && self.welcome.is_none() {
+            let viewport = self.inner.viewport().logical_size();
+            let x = f64::from(viewport.0) * 0.5;
+            let y = f64::from(viewport.1) * 0.5;
+            let selected =
+                self.text_selection
+                    .select_chapter_at(&mut self.inner, x as f32, y as f32)
+                    || self.text_selection.select_all_chapters(&mut self.inner);
+            if selected {
+                self.selection_menu.close(&mut self.inner);
+                self.clear_selection_scroll_timer();
+                self.request_redraw();
+            }
+            return true;
+        }
+
+        let find_modifier = primary_modifier;
         let is_f = matches!(&key.key, Key::Character(text) if text.eq_ignore_ascii_case("f"))
             || key.code == Code::KeyF;
         if find_modifier && is_f {
@@ -1657,6 +1719,20 @@ impl ReaderDocument {
             if self.search.input_is_focused(&self.inner) {
                 return false;
             }
+        }
+
+        if matches!(&key.key, Key::Named(NamedKey::Escape))
+            && (self.inner.has_text_selection()
+                || self.text_selection.active_pointer().is_some()
+                || self.selection_right_click)
+        {
+            self.text_selection.clear(&mut self.inner);
+            self.clear_selection_scroll_timer();
+            self.selection_pointer = None;
+            self.selection_right_click = false;
+            self.selection_menu.close(&mut self.inner);
+            self.request_redraw();
+            return true;
         }
 
         self.handle_scroll_key(key)
@@ -1760,6 +1836,43 @@ impl ReaderDocument {
         self.stop_autoscroll();
         self.menu_pointer = Some(control);
         true
+    }
+
+    fn start_text_selection(
+        &mut self,
+        pointer: &blitz_traits::events::BlitzPointerEvent,
+        timestamp: Timestamp,
+    ) -> bool {
+        if self.welcome.is_some() {
+            self.text_selection.reset_click_chain();
+            return false;
+        }
+        let allow =
+            pointer.is_mouse() && !self.is_interactive_at(pointer.client_x(), pointer.client_y());
+        if !allow {
+            self.text_selection.reset_click_chain();
+            return false;
+        }
+        let started = self
+            .text_selection
+            .begin_left(&mut self.inner, pointer, timestamp, true);
+        if started {
+            self.last_selection_scroll_tick = Instant::now();
+            self.request_redraw();
+        }
+        started
+    }
+
+    fn copy_selection(&self) -> bool {
+        if let Some(text) = self.inner.get_selected_text()
+            && !text.is_empty()
+        {
+            self.proxy
+                .send_event(BlitzShellEvent::SetClipboardText { text });
+            true
+        } else {
+            false
+        }
     }
 
     fn finish_selection_pointer(&mut self, x: f64, y: f64) -> bool {
@@ -2063,6 +2176,62 @@ impl ReaderDocument {
         doc.scroll_by(root_id, scroll_x, scroll_y, ScrollBehavior::Instant);
     }
 
+    fn update_selection_scroll_timer(&mut self) {
+        let viewport_height = f64::from(self.inner.viewport().logical_size().1);
+        let velocity = self.text_selection.scroll_velocity(viewport_height);
+        let mut tick = self
+            .selection_tick
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if velocity.abs() > 1.0 {
+            let now = Instant::now();
+            self.last_selection_scroll_tick = now;
+            *tick = Some(now + Duration::from_millis(16));
+            drop(tick);
+            self.proxy.wake_up();
+        } else {
+            *tick = None;
+        }
+    }
+
+    fn clear_selection_scroll_timer(&mut self) {
+        *self
+            .selection_tick
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    fn apply_selection_autoscroll(&mut self) {
+        let viewport_height = f64::from(self.inner.viewport().logical_size().1);
+        let velocity = self.text_selection.scroll_velocity(viewport_height);
+        if velocity.abs() <= 1.0 {
+            self.clear_selection_scroll_timer();
+            return;
+        }
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.last_selection_scroll_tick)
+            .as_secs_f64()
+            .clamp(0.0, 0.05);
+        self.last_selection_scroll_tick = now;
+        if dt > 0.0 {
+            let current = self.inner.viewport_scroll();
+            let max_scroll = self.max_viewport_scroll().1;
+            let target = (current.y + velocity * dt).clamp(0.0, max_scroll);
+            if (target - current.y).abs() > 0.01 {
+                self.scroll_viewport_to(current.x, target);
+                self.text_selection.extend_after_scroll(&mut self.inner);
+                self.update_scrollbar();
+            }
+        }
+        *self
+            .selection_tick
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(now + Duration::from_millis(16));
+        self.proxy.wake_up();
+    }
+
     fn sync_recent_books_from_disk(&mut self) {
         if self.last_recent_sync.elapsed() < RECENT_SYNC_THROTTLE {
             return;
@@ -2194,11 +2363,6 @@ impl Document for ReaderDocument {
                     self.stop_autoscroll();
                     self.selection_pointer = Some(control);
                     true
-                } else if pointer.button == MouseEventButton::Main && self.selection_menu.is_open()
-                {
-                    self.selection_menu.close(&mut self.inner);
-                    self.request_redraw();
-                    false
                 } else if let Some(control) = note_control {
                     self.stop_autoscroll();
                     self.note_pointer = Some(control);
@@ -2212,16 +2376,18 @@ impl Document for ReaderDocument {
                     self.welcome_pointer = Some(control);
                     true
                 } else if pointer.button == MouseEventButton::Secondary {
+                    self.text_selection.begin_right(pointer.id);
+                    self.clear_selection_scroll_timer();
+                    self.stop_autoscroll();
+                    self.selection_pointer = None;
                     if self.inner.has_text_selection() && self.inner.get_selected_text().is_some() {
                         self.selection_menu.show(&mut self.inner, x, y);
-                        self.selection_right_click = true;
-                        self.request_redraw();
-                        true
                     } else {
                         self.selection_menu.close(&mut self.inner);
-                        self.request_redraw();
-                        false
                     }
+                    self.selection_right_click = true;
+                    self.request_redraw();
+                    true
                 } else if pointer.button == MouseEventButton::Auxiliary {
                     if self.autoscroll.is_some() {
                         self.stop_autoscroll();
@@ -2235,13 +2401,22 @@ impl Document for ReaderDocument {
                 } else if pointer.button == MouseEventButton::Main
                     && self.scrollbar.drag_grab.is_none()
                 {
+                    if self.selection_menu.is_open() {
+                        self.selection_menu.close(&mut self.inner);
+                        self.request_redraw();
+                    }
                     if let Some((source, target)) = self.footnote_link_at(x as f32, y as f32) {
                         self.stop_autoscroll();
                         self.pending_note_click = Some((source, target));
                         true
+                    } else if self.begin_scrollbar_drag(x, y) {
+                        true
                     } else {
-                        self.begin_scrollbar_drag(x, y)
+                        self.start_text_selection(pointer, event.timestamp)
                     }
+                } else if pointer.button != MouseEventButton::Main {
+                    self.text_selection.reset_click_chain();
+                    true
                 } else {
                     false
                 }
@@ -2263,10 +2438,24 @@ impl Document for ReaderDocument {
                         self.set_chrome_visible(false);
                     }
                 }
-                if self.scrollbar.drag_grab.is_some() && self.autoscroll.is_none() {
+                if self.text_selection.active_pointer() == Some(pointer.id) {
+                    if pointer.is_mouse() && pointer.buttons.contains(MouseEventButtons::Primary) {
+                        self.text_selection.pointer_move(&mut self.inner, pointer);
+                        self.update_selection_scroll_timer();
+                        self.request_redraw();
+                    }
+                    true
+                } else if self.text_selection.right_is_active(pointer.id) {
+                    true
+                } else if self.scrollbar.drag_grab.is_some() && self.autoscroll.is_none() {
                     self.drag_scrollbar(y)
                 } else if self.autoscroll.is_some() {
                     self.update_autoscroll_pointer(x, y);
+                    true
+                } else if pointer.is_mouse()
+                    && pointer.buttons != MouseEventButtons::None
+                    && !pointer.buttons.contains(MouseEventButtons::Primary)
+                {
                     true
                 } else {
                     false
@@ -2289,7 +2478,16 @@ impl Document for ReaderDocument {
                         pending_touch_tap = Some((tap.start_x, tap.start_y));
                     }
                 }
-                if let Some(pressed) = self.welcome_pointer.take() {
+                if self.text_selection.active_pointer() == Some(pointer.id) {
+                    self.text_selection.end_left(pointer.id);
+                    self.clear_selection_scroll_timer();
+                    self.request_redraw();
+                    true
+                } else if self.text_selection.right_is_active(pointer.id) {
+                    self.text_selection.end_right(pointer.id);
+                    self.selection_right_click = false;
+                    true
+                } else if let Some(pressed) = self.welcome_pointer.take() {
                     if self.welcome_control_at(x as f32, y as f32) == Some(pressed) {
                         match pressed {
                             WelcomeControl::Open => self.choose_and_queue_book(),
@@ -2328,6 +2526,8 @@ impl Document for ReaderDocument {
                 } else if self.scrollbar.drag_grab.is_some() {
                     self.scrollbar.drag_grab = None;
                     true
+                } else if pointer.button != MouseEventButton::Main {
+                    true
                 } else {
                     false
                 }
@@ -2339,6 +2539,13 @@ impl Document for ReaderDocument {
                     .is_some_and(|tap| tap.pointer_id == pointer.id)
                 {
                     self.touch_tap = None;
+                    true
+                } else if self.text_selection.cancel_left(&mut self.inner, pointer.id) {
+                    self.clear_selection_scroll_timer();
+                    self.request_redraw();
+                    true
+                } else if self.text_selection.cancel_right(pointer.id) {
+                    self.selection_right_click = false;
                     true
                 } else if self.welcome_pointer.take().is_some() {
                     true
@@ -2374,6 +2581,11 @@ impl Document for ReaderDocument {
                 UiEventData::PointerDown(_) | UiEventData::PointerCancel(_)
             ) {
                 self.fragment_click = None;
+            }
+            if matches!(&event.data, UiEventData::PointerDown(_))
+                && self.text_selection.active_pointer().is_none()
+            {
+                self.text_selection.reset_click_chain();
             }
         } else {
             let fragment_target = self.update_fragment_click(&event);
@@ -2427,6 +2639,7 @@ impl Document for ReaderDocument {
     fn resolve_and_settle(&mut self, now: Timestamp, waker: Option<&Waker>) {
         apply_pending_initial_zoom(&mut self.inner, &mut self.pending_initial_zoom);
         self.sync_recent_books_from_disk();
+        self.apply_selection_autoscroll();
         self.apply_distraction_mode();
         self.apply_pinch_requests();
         self.sync_search_input();
