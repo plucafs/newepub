@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Waker};
 use std::time::Instant;
@@ -23,7 +24,8 @@ use blitz_dom::{
 };
 use blitz_html::HtmlDocument;
 use blitz_shell::{
-    BlitzApplication, BlitzShellEvent, BlitzShellProxy, WindowConfig, create_default_event_loop,
+    BlitzApplication, BlitzShellEvent, BlitzShellProvider, BlitzShellProxy, View, WindowConfig,
+    create_default_event_loop,
 };
 use blitz_traits::events::{
     BlitzKeyEvent, BlitzPointerId, BlitzWheelEvent, MouseEventButton, UiEvent, UiEventData,
@@ -47,6 +49,7 @@ use crate::reader::Session;
 use crate::settings::SettingsStore;
 
 mod line_size;
+mod loading;
 mod menu;
 mod notes;
 mod search;
@@ -77,26 +80,61 @@ struct PendingOpen {
 
 static PENDING_OPEN: Mutex<Option<PendingOpen>> = Mutex::new(None);
 
-/// Render a prepared session in a native Blitz window.
-pub fn run(session: Session) -> Result<()> {
-    let html = fs::read_to_string(session.page_path())
-        .with_context(|| format!("reading generated page {}", session.page_path().display()))?;
+struct ReaderChannels {
+    history_requests: Arc<Mutex<Vec<isize>>>,
+    search_wakeup: Arc<Mutex<Option<Instant>>>,
+    distraction_mode: Arc<AtomicBool>,
+    pinch_requests: Arc<Mutex<Vec<f64>>>,
+    fullscreen_requests: Arc<Mutex<Vec<bool>>>,
+}
 
-    let event_loop = create_default_event_loop();
-    let (proxy, receiver) = BlitzShellProxy::new(event_loop.create_proxy());
-    let mut application = BlitzApplication::new(proxy.clone(), receiver);
-    let history_requests = Arc::new(Mutex::new(Vec::<isize>::new()));
-    let search_wakeup = Arc::new(Mutex::new(None::<Instant>));
-    let distraction_mode = Arc::new(AtomicBool::new(false));
-    let pinch_requests = Arc::new(Mutex::new(Vec::<f64>::new()));
-    let fullscreen_requests = Arc::new(Mutex::new(Vec::<bool>::new()));
+impl ReaderChannels {
+    fn new() -> Self {
+        Self {
+            history_requests: Arc::new(Mutex::new(Vec::new())),
+            search_wakeup: Arc::new(Mutex::new(None)),
+            distraction_mode: Arc::new(AtomicBool::new(false)),
+            pinch_requests: Arc::new(Mutex::new(Vec::new())),
+            fullscreen_requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
 
+struct LoadingBook {
+    path: PathBuf,
+    receiver: Receiver<std::result::Result<Session, String>>,
+}
+
+fn window_attributes(title: &str) -> WindowAttributes {
+    WindowAttributes::default()
+        .with_title(title)
+        .with_surface_size(LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT))
+        .with_min_surface_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT))
+}
+
+fn static_document(html: &str) -> HtmlDocument {
+    HtmlDocument::from_html(
+        html,
+        DocumentConfig {
+            ua_stylesheets: vec![UserAgentStylesheet::default_sheet()],
+            net_provider: Some(Arc::new(LocalNetProvider)),
+            ..Default::default()
+        },
+    )
+}
+
+fn build_reader_document(
+    html: &str,
+    session: &Session,
+    proxy: BlitzShellProxy,
+    channels: &ReaderChannels,
+) -> ReaderDocument {
     let pending_navigation = Arc::new(Mutex::new(Vec::<Url>::new()));
     let navigation_provider = Arc::new(ReaderNavigationProvider {
         pending: Arc::clone(&pending_navigation),
     });
     let document = HtmlDocument::from_html(
-        &html,
+        html,
         DocumentConfig {
             base_url: Some(session.entry_url().to_string()),
             ua_stylesheets: vec![UserAgentStylesheet::default_sheet()],
@@ -110,34 +148,100 @@ pub fn run(session: Session) -> Result<()> {
         .iter()
         .filter_map(|url| Url::parse(url).ok())
         .collect();
-    let document = ReaderDocument::new(
+    ReaderDocument::new(
         document,
         proxy,
         session.position_key().to_string(),
         chapter_urls,
         pending_navigation,
-        Arc::clone(&history_requests),
-        Arc::clone(&search_wakeup),
-        Arc::clone(&distraction_mode),
-        Arc::clone(&pinch_requests),
-        Arc::clone(&fullscreen_requests),
-    );
+        Arc::clone(&channels.history_requests),
+        Arc::clone(&channels.search_wakeup),
+        Arc::clone(&channels.distraction_mode),
+        Arc::clone(&channels.pinch_requests),
+        Arc::clone(&channels.fullscreen_requests),
+    )
+}
 
-    let renderer = VelloWindowRenderer::new();
-    let attributes = WindowAttributes::default()
-        .with_title(session.window_title())
-        .with_surface_size(LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT))
-        .with_min_surface_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
-    let window = WindowConfig::with_attributes(Box::new(document), renderer, attributes);
+fn replace_window_document(
+    view: &mut View<VelloWindowRenderer>,
+    document: Box<dyn Document>,
+    proxy: BlitzShellProxy,
+) {
+    view.replace_document(document, false);
+    let doc_id = view.doc.inner().id();
+    view.doc
+        .inner_mut()
+        .set_shell_provider(Arc::new(BlitzShellProvider::new(
+            view.window.clone(),
+            proxy,
+            doc_id,
+        )));
+    view.request_redraw();
+}
+
+/// Render a prepared session in a native Blitz window.
+pub fn run(session: Session) -> Result<()> {
+    let html = fs::read_to_string(session.page_path())
+        .with_context(|| format!("reading generated page {}", session.page_path().display()))?;
+
+    let event_loop = create_default_event_loop();
+    let (proxy, receiver) = BlitzShellProxy::new(event_loop.create_proxy());
+    let mut application = BlitzApplication::new(proxy.clone(), receiver);
+    let channels = ReaderChannels::new();
+    let document = build_reader_document(&html, &session, proxy, &channels);
+    let window = WindowConfig::with_attributes(
+        Box::new(document),
+        VelloWindowRenderer::new(),
+        window_attributes(session.window_title()),
+    );
     application.add_window(window);
 
     let application = ReaderApplication {
         inner: application,
-        history_requests,
-        search_wakeup,
-        distraction_mode,
-        pinch_requests,
-        fullscreen_requests,
+        channels,
+        loading: None,
+    };
+    event_loop
+        .run_app(Box::new(application))
+        .map_err(|error| anyhow!("running the reader window: {error}"))
+}
+
+/// Show a loading window immediately, then open the book in the background.
+pub fn run_loading(path: PathBuf) -> Result<()> {
+    let dark = SettingsStore::load().dark_mode();
+    let loading_html = loading::loading_html(&path, dark);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "book".to_string());
+
+    let event_loop = create_default_event_loop();
+    let (proxy, receiver) = BlitzShellProxy::new(event_loop.create_proxy());
+    let mut application = BlitzApplication::new(proxy.clone(), receiver);
+    let channels = ReaderChannels::new();
+    let document = static_document(&loading_html);
+    let window = WindowConfig::with_attributes(
+        Box::new(document),
+        VelloWindowRenderer::new(),
+        window_attributes(&format!("Opening {name} — Newepub")),
+    );
+    application.add_window(window);
+
+    let (sender, receiver) = mpsc::channel();
+    let thread_path = path.clone();
+    let thread_proxy = proxy.clone();
+    std::thread::spawn(move || {
+        let result = Session::open(&thread_path).map_err(|error| format!("{error:#}"));
+        let _ = sender.send(result);
+        thread_proxy.wake_up();
+    });
+
+    let application = ReaderApplication {
+        inner: application,
+        channels,
+        loading: Some(LoadingBook { path, receiver }),
     };
     event_loop
         .run_app(Box::new(application))
@@ -148,17 +252,15 @@ pub fn run(session: Session) -> Result<()> {
 /// before Blitz's shell collapses them into the auxiliary (middle) button.
 struct ReaderApplication {
     inner: BlitzApplication<VelloWindowRenderer>,
-    history_requests: Arc<Mutex<Vec<isize>>>,
-    search_wakeup: Arc<Mutex<Option<Instant>>>,
-    distraction_mode: Arc<AtomicBool>,
-    pinch_requests: Arc<Mutex<Vec<f64>>>,
-    fullscreen_requests: Arc<Mutex<Vec<bool>>>,
+    channels: ReaderChannels,
+    loading: Option<LoadingBook>,
 }
 
 impl ReaderApplication {
     fn apply_fullscreen_requests(&mut self) {
         let entering = {
             let mut requests = self
+                .channels
                 .fullscreen_requests
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -169,7 +271,9 @@ impl ReaderApplication {
         let Some(entering) = entering else {
             return;
         };
-        self.distraction_mode.store(entering, Ordering::Relaxed);
+        self.channels
+            .distraction_mode
+            .store(entering, Ordering::Relaxed);
         for view in self.inner.windows.values_mut() {
             view.window.set_fullscreen(if entering {
                 Some(Fullscreen::Borderless(None))
@@ -177,6 +281,72 @@ impl ReaderApplication {
                 None
             });
             view.request_redraw();
+        }
+    }
+
+    fn handle_loading_result(&mut self) {
+        if self.inner.windows.is_empty() {
+            return;
+        }
+        let received = match self.loading.as_ref() {
+            Some(loading) => match loading.receiver.try_recv() {
+                Ok(result) => Some((loading.path.clone(), result)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some((
+                    loading.path.clone(),
+                    Err("the book loader stopped unexpectedly".to_string()),
+                )),
+            },
+            None => None,
+        };
+        let Some((path, result)) = received else {
+            return;
+        };
+        self.loading = None;
+        match result {
+            Ok(session) => self.install_session(&path, session),
+            Err(message) => self.show_open_error(&path, &message),
+        }
+    }
+
+    fn install_session(&mut self, opened_path: &Path, session: Session) {
+        if let Err(error) = SettingsStore::load().add_recent_book(opened_path) {
+            eprintln!("newepub: could not save recent books: {error:#}");
+        }
+        let loaded = (|| -> Result<()> {
+            let html = fs::read_to_string(session.page_path()).with_context(|| {
+                format!("reading generated page {}", session.page_path().display())
+            })?;
+            let proxy = self.inner.proxy.clone();
+            let document = build_reader_document(&html, &session, proxy.clone(), &self.channels);
+            let view = self
+                .inner
+                .windows
+                .values_mut()
+                .next()
+                .ok_or_else(|| anyhow!("reader window is no longer available"))?;
+            replace_window_document(view, Box::new(document), proxy);
+            view.window.set_title(session.window_title());
+            Ok(())
+        })();
+        if let Err(error) = loaded {
+            self.show_open_error(opened_path, &format!("{error:#}"));
+        }
+    }
+
+    fn show_open_error(&mut self, path: &Path, message: &str) {
+        let mut settings = SettingsStore::load();
+        if let Err(error) = settings.remove_recent_book(path) {
+            eprintln!("newepub: could not save recent books: {error:#}");
+        }
+        let html = loading::error_html(path, message, settings.dark_mode());
+        let proxy = self.inner.proxy.clone();
+        let document = static_document(&html);
+        if let Some(view) = self.inner.windows.values_mut().next() {
+            replace_window_document(view, Box::new(document), proxy);
+            view.window.set_title("Could not open book — Newepub");
+        } else {
+            eprintln!("newepub: could not open {}: {message}", path.display());
         }
     }
 }
@@ -198,7 +368,8 @@ impl ApplicationHandler for ReaderApplication {
     ) {
         if let WindowEvent::PinchGesture { delta, .. } = &event {
             if delta.is_finite() && *delta != 0.0 {
-                self.pinch_requests
+                self.channels
+                    .pinch_requests
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push(*delta);
@@ -219,7 +390,9 @@ impl ApplicationHandler for ReaderApplication {
                     } else {
                         None
                     });
-                    self.distraction_mode.store(entering, Ordering::Relaxed);
+                    self.channels
+                        .distraction_mode
+                        .store(entering, Ordering::Relaxed);
                     view.request_redraw();
                 }
             }
@@ -234,7 +407,8 @@ impl ApplicationHandler for ReaderApplication {
         {
             if *state == ElementState::Pressed {
                 let delta = if *button == MouseButton::Back { -1 } else { 1 };
-                self.history_requests
+                self.channels
+                    .history_requests
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push(delta);
@@ -249,10 +423,12 @@ impl ApplicationHandler for ReaderApplication {
 
     fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
         self.inner.proxy_wake_up(event_loop);
+        self.handle_loading_result();
         self.apply_fullscreen_requests();
     }
 
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
+        self.handle_loading_result();
         self.apply_fullscreen_requests();
         self.inner.about_to_wait(event_loop);
         let pending_open = PENDING_OPEN
@@ -276,6 +452,7 @@ impl ApplicationHandler for ReaderApplication {
             }
         }
         let deadline = *self
+            .channels
             .search_wakeup
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -779,8 +956,18 @@ impl ReaderDocument {
         self.scroll_viewport_to(current_x, target_y);
         let after = self.viewport_position();
         self.record_navigation(before, after);
+        self.persist_position_at(after.y);
         self.update_scrollbar();
         true
+    }
+
+    fn persist_position_at(&mut self, scroll_y: f64) {
+        if self.position_key.is_empty() {
+            return;
+        }
+        if let Err(error) = self.positions.record(&self.position_key, scroll_y) {
+            eprintln!("newepub: could not save reading position: {error:#}");
+        }
     }
 
     fn record_navigation(&mut self, from: ReadingPosition, to: ReadingPosition) {
@@ -820,6 +1007,7 @@ impl ReaderDocument {
         self.history_index = target_index;
         let target = self.history[target_index];
         self.scroll_viewport_to(target.x, target.y);
+        self.persist_position_at(target.y);
         self.update_scrollbar();
         self.update_history_buttons();
         true
@@ -1272,16 +1460,38 @@ impl ReaderDocument {
         self.request_redraw();
     }
 
-    fn open_recent_book(&mut self, index: usize) {
+    fn refresh_recent_menu(&mut self) {
+        let recent = self.settings.recent_books().to_vec();
+        self.menu.set_recent_books(&mut self.inner, &recent);
+    }
+
+    fn open_recent_book(&mut self, index: usize) -> bool {
         let Some(path) = self.settings.recent_books().get(index).map(PathBuf::from) else {
-            return;
+            return false;
         };
+        if !path.is_file() {
+            if let Err(error) = self.settings.remove_recent_book(&path) {
+                eprintln!("newepub: could not save recent books: {error:#}");
+            }
+            self.refresh_recent_menu();
+            return false;
+        }
         if let Err(error) = self.settings.add_recent_book(&path) {
             eprintln!("newepub: could not save recent books: {error:#}");
         }
-        let recent = self.settings.recent_books().to_vec();
-        self.menu.set_recent_books(&mut self.inner, &recent);
+        self.refresh_recent_menu();
         self.queue_open_book(path, false);
+        true
+    }
+
+    fn delete_recent_book(&mut self, index: usize) {
+        let Some(path) = self.settings.recent_books().get(index).map(PathBuf::from) else {
+            return;
+        };
+        if let Err(error) = self.settings.remove_recent_book(&path) {
+            eprintln!("newepub: could not save recent books: {error:#}");
+        }
+        self.refresh_recent_menu();
     }
 
     fn welcome_button_at(&self, x: f64, y: f64) -> bool {
@@ -1384,8 +1594,12 @@ impl ReaderDocument {
                     self.menu.toggle_recent(&mut self.inner, &recent);
                 }
                 MenuControl::RecentBook(index) => {
-                    self.menu.close(&mut self.inner);
-                    self.open_recent_book(index);
+                    if self.open_recent_book(index) {
+                        self.menu.close(&mut self.inner);
+                    }
+                }
+                MenuControl::RecentDelete(index) => {
+                    self.delete_recent_book(index);
                 }
                 MenuControl::DarkMode => {
                     self.menu.close(&mut self.inner);

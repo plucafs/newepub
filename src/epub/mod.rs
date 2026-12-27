@@ -18,6 +18,8 @@ use regex::{Captures, Regex};
 use roxmltree::Document;
 use url::Url;
 
+use crate::settings::MAX_RECENT_BOOKS;
+
 /// One readable spine item.
 #[derive(Debug, Clone)]
 pub struct Chapter {
@@ -659,11 +661,17 @@ html[data-newepub-chrome-hidden="true"] #newepub-menubar {
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.24);
 }
 #newepub-menu-file-popup { left: 84px; min-width: 190px; }
-#newepub-menu-recent-popup { top: 64px; left: 268px; min-width: 280px; max-width: 420px; }
+#newepub-menu-recent-popup {
+  top: 64px;
+  left: 268px;
+  min-width: 300px;
+  max-width: 420px;
+  max-height: 70vh;
+  overflow-y: auto;
+}
 #newepub-menu-edit-popup { left: 130px; min-width: 210px; }
 #newepub-menu-view-popup { left: 172px; min-width: 236px; }
 #newepub-menu-file-popup button,
-#newepub-menu-recent-popup button,
 #newepub-menu-view-popup button,
 #newepub-menu-edit-popup button {
   display: flex;
@@ -677,16 +685,47 @@ html[data-newepub-chrome-hidden="true"] #newepub-menubar {
   color: #1f1f1f;
   text-align: left;
 }
+.newepub-recent-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
 #newepub-menu-recent-popup button {
+  height: 25px;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: #1f1f1f;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+#newepub-menu-recent-popup .newepub-recent-open {
   display: block;
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0 10px 0 14px;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+#newepub-menu-recent-popup .newepub-recent-delete {
+  display: block;
+  flex: 0 0 auto;
+  width: auto;
+  margin: 0 4px 0 0;
+  padding: 0 7px;
+  color: #9b2c2c;
+  font-size: 11px;
+}
 #newepub-menu-file-popup button:hover,
-#newepub-menu-recent-popup button:hover,
 #newepub-menu-view-popup button:hover,
 #newepub-menu-edit-popup button:hover { background: rgba(0, 0, 0, 0.09); }
+#newepub-menu-recent-popup .newepub-recent-open:hover { background: rgba(0, 0, 0, 0.09); }
+#newepub-menu-recent-popup .newepub-recent-delete:hover {
+  background: rgba(155, 44, 44, 0.12);
+  color: #7a1f1f;
+}
 #newepub-menu-recent-empty {
   display: none;
   height: 25px;
@@ -770,13 +809,20 @@ html.newepub-dark #newepub-menu-edit-popup {
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.5);
 }
 html.newepub-dark #newepub-menu-file-popup button,
-html.newepub-dark #newepub-menu-recent-popup button,
 html.newepub-dark #newepub-menu-view-popup button,
 html.newepub-dark #newepub-menu-edit-popup button { color: #e6e6e6; }
+html.newepub-dark #newepub-menu-recent-popup button { color: #e6e6e6; }
 html.newepub-dark #newepub-menu-file-popup button:hover,
-html.newepub-dark #newepub-menu-recent-popup button:hover,
 html.newepub-dark #newepub-menu-view-popup button:hover,
 html.newepub-dark #newepub-menu-edit-popup button:hover { background: rgba(255, 255, 255, 0.1); }
+html.newepub-dark #newepub-menu-recent-popup .newepub-recent-open:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+html.newepub-dark #newepub-menu-recent-popup .newepub-recent-delete { color: #ff9b9b; }
+html.newepub-dark #newepub-menu-recent-popup .newepub-recent-delete:hover {
+  background: rgba(255, 100, 100, 0.16);
+  color: #ffc0c0;
+}
 html.newepub-dark #newepub-menu-recent-empty { color: #a0a0a0; }
 html.newepub-dark #newepub-menu-dark.is-active,
 html.newepub-dark #newepub-menu-fullscreen.is-active { color: #ffffff; }
@@ -940,7 +986,7 @@ pub fn write_single_page(book_dir: &Path, book: &Book) -> Result<PathBuf> {
         merged_body.push_str("\n</section>\n");
     }
 
-    let menu_html = concat!(
+    let mut menu_html = String::from(concat!(
         r#"<div id="newepub-menubar" role="menubar">"#,
         r#"<button id="newepub-history-back" type="button" role="menuitem" title="Back (Alt+Left)" aria-label="Back" disabled>&#8592;</button>"#,
         r#"<button id="newepub-history-forward" type="button" role="menuitem" title="Forward (Alt+Right)" aria-label="Forward" disabled>&#8594;</button>"#,
@@ -952,12 +998,13 @@ pub fn write_single_page(book_dir: &Path, book: &Book) -> Result<PathBuf> {
         r#"<button id="newepub-menu-recent" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false"><span>Recent</span><span class="newepub-menu-submenu-arrow" aria-hidden="true">&#8250;</span></button>"#,
         r#"</div>"#,
         r#"<div id="newepub-menu-recent-popup" role="menu" aria-label="Recent books">"#,
-        r#"<button id="newepub-recent-book-0" type="button" role="menuitem" style="display:none"></button>"#,
-        r#"<button id="newepub-recent-book-1" type="button" role="menuitem" style="display:none"></button>"#,
-        r#"<button id="newepub-recent-book-2" type="button" role="menuitem" style="display:none"></button>"#,
-        r#"<button id="newepub-recent-book-3" type="button" role="menuitem" style="display:none"></button>"#,
-        r#"<button id="newepub-recent-book-4" type="button" role="menuitem" style="display:none"></button>"#,
-        r#"<button id="newepub-recent-book-5" type="button" role="menuitem" style="display:none"></button>"#,
+    ));
+    for index in 0..MAX_RECENT_BOOKS {
+        menu_html.push_str(&format!(
+            r#"<div id="newepub-recent-row-{index}" class="newepub-recent-row" style="display:none"><button id="newepub-recent-book-{index}" class="newepub-recent-open" type="button" role="menuitem"></button><button id="newepub-recent-delete-{index}" class="newepub-recent-delete" type="button" title="Remove from recent">Delete</button></div>"#
+        ));
+    }
+    menu_html.push_str(concat!(
         r#"<div id="newepub-menu-recent-empty" role="menuitem" aria-disabled="true">No recent books</div>"#,
         r#"</div>"#,
         r#"<button id="newepub-menu-edit" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false">Edit</button>"#,
@@ -976,7 +1023,7 @@ pub fn write_single_page(book_dir: &Path, book: &Book) -> Result<PathBuf> {
         r#"<button id="newepub-menu-zoom-reset" type="button" role="menuitem"><span>Actual size</span><span class="newepub-menu-shortcut">Ctrl+0</span></button>"#,
         r#"</div>"#,
         r#"</div>"#
-    );
+    ));
     let page = format!(
         "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n{CSP_META}\n<title>{title}</title>\n{merged_head}\n<style data-newepub-reader-base=\"true\">{READER_BASE_CSS}</style>\n</head>\n<body data-newepub-book=\"true\">\n{merged_body}\n{menu_html}\n{SCROLLBAR_HTML}\n</body>\n</html>\n",
         title = escape_html(&book.title),
@@ -1638,9 +1685,12 @@ mod tests {
         assert!(page.contains("id=\"newepub-menu-recent\""));
         assert!(page.contains("id=\"newepub-menu-recent-popup\""));
         assert!(page.contains("id=\"newepub-menu-recent-empty\""));
-        for index in 0..6 {
+        for index in 0..MAX_RECENT_BOOKS {
+            assert!(page.contains(&format!("id=\"newepub-recent-row-{index}\"")));
             assert!(page.contains(&format!("id=\"newepub-recent-book-{index}\"")));
+            assert!(page.contains(&format!("id=\"newepub-recent-delete-{index}\"")));
         }
+        assert!(!page.contains(&format!("id=\"newepub-recent-book-{MAX_RECENT_BOOKS}\"")));
         assert!(page.contains("id=\"newepub-menu-view\""));
         assert!(page.contains("id=\"newepub-menu-edit\""));
         assert!(page.contains("id=\"newepub-menu-edit-popup\""));

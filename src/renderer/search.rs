@@ -1150,9 +1150,9 @@ fn normalize_adjacent_text(doc: &mut BaseDocument, parents: &[NodeId]) {
 
 fn marker_style(active: bool) -> &'static str {
     if active {
-        "display:inline !important; background:rgba(110,110,110,0.55) !important; margin:0 !important; padding:0 !important; border:0 !important; outline:1px solid rgba(30,30,30,0.8) !important; box-shadow:none !important; text-shadow:none !important;"
+        "display:inline !important; background:rgba(255,165,0,0.66) !important; margin:0 !important; padding:0 !important; border:0 !important; outline:1px solid rgba(170,85,0,0.9) !important; box-shadow:none !important; text-shadow:none !important;"
     } else {
-        "display:inline !important; background:rgba(150,150,150,0.35) !important; margin:0 !important; padding:0 !important; border:0 !important; outline:none !important; box-shadow:none !important; text-shadow:none !important;"
+        "display:inline !important; background:rgba(255,225,90,0.55) !important; margin:0 !important; padding:0 !important; border:0 !important; outline:none !important; box-shadow:none !important; text-shadow:none !important;"
     }
 }
 
@@ -1377,13 +1377,13 @@ mod tests {
         };
         let first = search.matches[0].fragments[0];
         let second = search.matches[1].fragments[0];
-        assert!(style_of(&doc, first).contains("110,110,110"));
-        assert!(style_of(&doc, second).contains("150,150,150"));
+        assert!(style_of(&doc, first).contains("255,165,0"));
+        assert!(style_of(&doc, second).contains("255,225,90"));
         assert!(!style_of(&doc, first).contains("color:"));
 
         search.step(&mut doc, 1);
-        assert!(style_of(&doc, first).contains("150,150,150"));
-        assert!(style_of(&doc, second).contains("110,110,110"));
+        assert!(style_of(&doc, first).contains("255,225,90"));
+        assert!(style_of(&doc, second).contains("255,165,0"));
         search.close(&mut doc);
     }
 

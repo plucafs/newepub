@@ -20,8 +20,11 @@ pub const MENU_OPEN_ID: &str = "newepub-menu-open";
 pub const MENU_RECENT_ID: &str = "newepub-menu-recent";
 pub const MENU_RECENT_POPUP_ID: &str = "newepub-menu-recent-popup";
 pub const MENU_RECENT_EMPTY_ID: &str = "newepub-menu-recent-empty";
+pub const RECENT_ROW_ID_PREFIX: &str = "newepub-recent-row-";
 pub const RECENT_BOOK_ID_PREFIX: &str = "newepub-recent-book-";
-pub const MAX_RECENT_BOOK_ITEMS: usize = 6;
+pub const RECENT_DELETE_ID_PREFIX: &str = "newepub-recent-delete-";
+pub const MAX_RECENT_BOOK_ITEMS: usize = crate::settings::MAX_RECENT_BOOKS;
+const RECENT_LABEL_MAX_CHARS: usize = 40;
 pub const MENU_EDIT_ID: &str = "newepub-menu-edit";
 pub const MENU_EDIT_POPUP_ID: &str = "newepub-menu-edit-popup";
 pub const MENU_DARK_ID: &str = "newepub-menu-dark";
@@ -46,6 +49,7 @@ pub enum MenuControl {
     Open,
     Recent,
     RecentBook(usize),
+    RecentDelete(usize),
     DarkMode,
     ZoomIn,
     ZoomOut,
@@ -70,6 +74,7 @@ pub struct MenuState {
     recent_id: Option<NodeId>,
     recent_popup_id: Option<NodeId>,
     recent_empty_id: Option<NodeId>,
+    recent_rows: Vec<Option<NodeId>>,
     recent_items: Vec<Option<NodeId>>,
     recent_open: bool,
     edit_id: Option<NodeId>,
@@ -91,6 +96,9 @@ impl MenuState {
             recent_id: doc.get_element_by_id(MENU_RECENT_ID),
             recent_popup_id: doc.get_element_by_id(MENU_RECENT_POPUP_ID),
             recent_empty_id: doc.get_element_by_id(MENU_RECENT_EMPTY_ID),
+            recent_rows: (0..MAX_RECENT_BOOK_ITEMS)
+                .map(|index| doc.get_element_by_id(&format!("{RECENT_ROW_ID_PREFIX}{index}")))
+                .collect(),
             recent_items: (0..MAX_RECENT_BOOK_ITEMS)
                 .map(|index| doc.get_element_by_id(&format!("{RECENT_BOOK_ID_PREFIX}{index}")))
                 .collect(),
@@ -123,16 +131,25 @@ impl MenuState {
     }
 
     pub fn set_recent_books(&mut self, doc: &mut BaseDocument, books: &[String]) {
-        for (index, item) in self.recent_items.clone().into_iter().enumerate() {
-            let Some(item_id) = item else {
-                continue;
-            };
+        for index in 0..MAX_RECENT_BOOK_ITEMS {
+            let row_id = self.recent_rows.get(index).copied().flatten();
+            let item_id = self.recent_items.get(index).copied().flatten();
             if let Some(path) = books.get(index) {
-                doc.set_style_property(item_id, "display", "block");
-                set_attribute(doc, item_id, "title", path);
-                set_element_text(doc, item_id, &recent_book_label(path));
+                if let Some(row_id) = row_id {
+                    doc.set_style_property(row_id, "display", "flex");
+                }
+                if let Some(item_id) = item_id {
+                    doc.set_style_property(item_id, "display", "block");
+                    set_attribute(doc, item_id, "title", path);
+                    set_element_text(doc, item_id, &recent_book_label(path));
+                }
             } else {
-                doc.set_style_property(item_id, "display", "none");
+                if let Some(row_id) = row_id {
+                    doc.set_style_property(row_id, "display", "none");
+                }
+                if let Some(item_id) = item_id {
+                    doc.set_style_property(item_id, "display", "none");
+                }
             }
         }
         if let Some(empty_id) = self.recent_empty_id {
@@ -360,12 +377,18 @@ fn set_element_text(doc: &mut BaseDocument, id: NodeId, text: &str) {
 }
 
 fn recent_book_label(path: &str) -> String {
-    Path::new(path)
+    let name = Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| path.to_string())
+        .unwrap_or_else(|| path.to_string());
+    if name.chars().count() <= RECENT_LABEL_MAX_CHARS {
+        return name;
+    }
+    let mut truncated: String = name.chars().take(RECENT_LABEL_MAX_CHARS - 1).collect();
+    truncated.push('…');
+    truncated
 }
 
 fn parse_recent_book_control(id: &str) -> Option<MenuControl> {
@@ -374,6 +397,14 @@ fn parse_recent_book_control(id: &str) -> Option<MenuControl> {
         .parse::<usize>()
         .ok()?;
     (index < MAX_RECENT_BOOK_ITEMS).then_some(MenuControl::RecentBook(index))
+}
+
+fn parse_recent_delete_control(id: &str) -> Option<MenuControl> {
+    let index = id
+        .strip_prefix(RECENT_DELETE_ID_PREFIX)?
+        .parse::<usize>()
+        .ok()?;
+    (index < MAX_RECENT_BOOK_ITEMS).then_some(MenuControl::RecentDelete(index))
 }
 
 pub fn control_at(doc: &BaseDocument, x: f32, y: f32) -> Option<MenuControl> {
@@ -392,6 +423,7 @@ pub fn control_at(doc: &BaseDocument, x: f32, y: f32) -> Option<MenuControl> {
                 MENU_OPEN_ID => Some(MenuControl::Open),
                 MENU_RECENT_ID => Some(MenuControl::Recent),
                 id if id.starts_with(RECENT_BOOK_ID_PREFIX) => parse_recent_book_control(id),
+                id if id.starts_with(RECENT_DELETE_ID_PREFIX) => parse_recent_delete_control(id),
                 MENU_DARK_ID => Some(MenuControl::DarkMode),
                 MENU_ZOOM_IN_ID => Some(MenuControl::ZoomIn),
                 MENU_ZOOM_OUT_ID => Some(MenuControl::ZoomOut),
@@ -428,12 +460,9 @@ mod tests {
                         <button id="newepub-menu-recent" aria-haspopup="true" aria-expanded="false">Recent</button>
                     </div>
                     <div id="newepub-menu-recent-popup" style="display:none">
-                        <button id="newepub-recent-book-0" style="display:none"></button>
-                        <button id="newepub-recent-book-1" style="display:none"></button>
-                        <button id="newepub-recent-book-2" style="display:none"></button>
-                        <button id="newepub-recent-book-3" style="display:none"></button>
-                        <button id="newepub-recent-book-4" style="display:none"></button>
-                        <button id="newepub-recent-book-5" style="display:none"></button>
+                        <div id="newepub-recent-row-0" style="display:none"><button id="newepub-recent-book-0" style="display:none"></button><button id="newepub-recent-delete-0">Delete</button></div>
+                        <div id="newepub-recent-row-1" style="display:none"><button id="newepub-recent-book-1" style="display:none"></button><button id="newepub-recent-delete-1">Delete</button></div>
+                        <div id="newepub-recent-row-2" style="display:none"><button id="newepub-recent-book-2" style="display:none"></button><button id="newepub-recent-delete-2">Delete</button></div>
                         <div id="newepub-menu-recent-empty" role="menuitem" aria-disabled="true">No recent books</div>
                     </div>
                     <button id="newepub-menu-view" aria-expanded="false">View</button>
@@ -551,6 +580,8 @@ mod tests {
                 .and_then(|node| node.attr(local_name!("aria-expanded"))),
             Some("true")
         );
+        let first_row = doc.get_element_by_id("newepub-recent-row-0").unwrap();
+        assert_eq!(doc.resolved_style_value(first_row, "display"), "flex");
         let first = doc.get_element_by_id("newepub-recent-book-0").unwrap();
         assert_eq!(doc.resolved_style_value(first, "display"), "block");
         assert_eq!(
@@ -573,6 +604,8 @@ mod tests {
         );
         let third = doc.get_element_by_id("newepub-recent-book-2").unwrap();
         assert_eq!(doc.resolved_style_value(third, "display"), "none");
+        let third_row = doc.get_element_by_id("newepub-recent-row-2").unwrap();
+        assert_eq!(doc.resolved_style_value(third_row, "display"), "none");
         let empty = doc.get_element_by_id(MENU_RECENT_EMPTY_ID).unwrap();
         assert_eq!(doc.resolved_style_value(empty, "display"), "none");
 
@@ -589,11 +622,23 @@ mod tests {
         menu.toggle_view(&mut doc);
         assert!(!menu.is_recent_open());
         assert_eq!(
-            parse_recent_book_control("newepub-recent-book-5"),
-            Some(MenuControl::RecentBook(5))
+            parse_recent_book_control("newepub-recent-book-29"),
+            Some(MenuControl::RecentBook(29))
         );
-        assert_eq!(parse_recent_book_control("newepub-recent-book-6"), None);
+        assert_eq!(parse_recent_book_control("newepub-recent-book-30"), None);
         assert_eq!(parse_recent_book_control("newepub-menu-recent"), None);
+        assert_eq!(
+            parse_recent_delete_control("newepub-recent-delete-12"),
+            Some(MenuControl::RecentDelete(12))
+        );
+        assert_eq!(
+            parse_recent_delete_control("newepub-recent-delete-30"),
+            None
+        );
+        assert_eq!(
+            recent_book_label("/books/abcdefghijklmnopqrstuvwxyz0123456789abcdef.epub"),
+            "abcdefghijklmnopqrstuvwxyz0123456789abc…"
+        );
     }
 
     #[test]
