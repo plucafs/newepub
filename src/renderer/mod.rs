@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use anyrender_vello::VelloWindowRenderer;
@@ -72,10 +72,18 @@ const AUTOSCROLL_SPEED_PER_PIXEL: f64 = 1.8;
 const MIN_ZOOM: f32 = 0.5;
 const MAX_ZOOM: f32 = 3.0;
 const ZOOM_STEP: f32 = 0.1;
+const RECENT_SYNC_INTERVAL: Duration = Duration::from_millis(350);
+const RECENT_SYNC_THROTTLE: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenDestination {
+    SpawnWindow,
+    ReplaceInWindow,
+}
 
 struct PendingOpen {
     path: PathBuf,
-    close_current: bool,
+    destination: OpenDestination,
 }
 
 static PENDING_OPEN: Mutex<Option<PendingOpen>> = Mutex::new(None);
@@ -103,6 +111,27 @@ impl ReaderChannels {
 struct LoadingBook {
     path: PathBuf,
     receiver: Receiver<std::result::Result<Session, String>>,
+}
+
+fn book_display_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "book".to_string())
+}
+
+fn spawn_book_loader(
+    path: PathBuf,
+    proxy: BlitzShellProxy,
+) -> Receiver<std::result::Result<Session, String>> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = Session::open(&path).map_err(|error| format!("{error:#}"));
+        let _ = sender.send(result);
+        proxy.wake_up();
+    });
+    receiver
 }
 
 fn window_attributes(title: &str) -> WindowAttributes {
@@ -200,6 +229,7 @@ pub fn run(session: Session) -> Result<()> {
         inner: application,
         channels,
         loading: None,
+        last_recent_poll: Instant::now(),
     };
     event_loop
         .run_app(Box::new(application))
@@ -210,12 +240,7 @@ pub fn run(session: Session) -> Result<()> {
 pub fn run_loading(path: PathBuf) -> Result<()> {
     let dark = SettingsStore::load().dark_mode();
     let loading_html = loading::loading_html(&path, dark);
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| "book".to_string());
+    let name = book_display_name(&path);
 
     let event_loop = create_default_event_loop();
     let (proxy, receiver) = BlitzShellProxy::new(event_loop.create_proxy());
@@ -229,19 +254,13 @@ pub fn run_loading(path: PathBuf) -> Result<()> {
     );
     application.add_window(window);
 
-    let (sender, receiver) = mpsc::channel();
-    let thread_path = path.clone();
-    let thread_proxy = proxy.clone();
-    std::thread::spawn(move || {
-        let result = Session::open(&thread_path).map_err(|error| format!("{error:#}"));
-        let _ = sender.send(result);
-        thread_proxy.wake_up();
-    });
+    let receiver = spawn_book_loader(path.clone(), proxy);
 
     let application = ReaderApplication {
         inner: application,
         channels,
         loading: Some(LoadingBook { path, receiver }),
+        last_recent_poll: Instant::now(),
     };
     event_loop
         .run_app(Box::new(application))
@@ -254,6 +273,7 @@ struct ReaderApplication {
     inner: BlitzApplication<VelloWindowRenderer>,
     channels: ReaderChannels,
     loading: Option<LoadingBook>,
+    last_recent_poll: Instant,
 }
 
 impl ReaderApplication {
@@ -282,6 +302,41 @@ impl ReaderApplication {
             });
             view.request_redraw();
         }
+    }
+
+    fn start_loading_in_window(&mut self, path: PathBuf) {
+        if self.loading.is_some() {
+            return;
+        }
+        self.channels
+            .history_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        *self
+            .channels
+            .search_wakeup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.channels
+            .pinch_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+
+        let dark = SettingsStore::load().dark_mode();
+        let loading_html = loading::loading_html(&path, dark);
+        let title = format!("Opening {} — Newepub", book_display_name(&path));
+        let proxy = self.inner.proxy.clone();
+        let document = static_document(&loading_html);
+        let Some(view) = self.inner.windows.values_mut().next() else {
+            return;
+        };
+        replace_window_document(view, Box::new(document), proxy.clone());
+        view.window.set_title(&title);
+
+        let receiver = spawn_book_loader(path.clone(), proxy);
+        self.loading = Some(LoadingBook { path, receiver });
     }
 
     fn handle_loading_result(&mut self) {
@@ -436,35 +491,46 @@ impl ApplicationHandler for ReaderApplication {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some(request) = pending_open {
-            match spawn_book_window(&request.path) {
-                Ok(()) => {
-                    if request.close_current {
+            match request.destination {
+                OpenDestination::SpawnWindow => match spawn_book_window(&request.path) {
+                    Ok(()) => {
                         event_loop.exit();
                         return;
                     }
-                }
-                Err(error) => {
-                    eprintln!(
-                        "newepub: could not open {}: {error}",
-                        request.path.display()
-                    );
-                }
+                    Err(error) => {
+                        eprintln!(
+                            "newepub: could not open {}: {error}",
+                            request.path.display()
+                        );
+                    }
+                },
+                OpenDestination::ReplaceInWindow => self.start_loading_in_window(request.path),
             }
         }
+
+        let now = Instant::now();
+        if now >= self.last_recent_poll + RECENT_SYNC_INTERVAL {
+            self.last_recent_poll = now;
+            for view in self.inner.windows.values() {
+                view.request_redraw();
+            }
+        }
+        let mut next_wakeup = self.last_recent_poll + RECENT_SYNC_INTERVAL;
         let deadline = *self
             .channels
             .search_wakeup
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(deadline) = deadline {
-            if Instant::now() >= deadline {
+            if now >= deadline {
                 for view in self.inner.windows.values() {
                     view.request_redraw();
                 }
-            } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            } else if deadline < next_wakeup {
+                next_wakeup = deadline;
             }
         }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(next_wakeup));
     }
 }
 
@@ -502,6 +568,7 @@ struct ReaderDocument {
     history_forward_id: Option<NodeId>,
     history_button_state: Option<(bool, String, bool, String)>,
     settings: SettingsStore,
+    last_recent_sync: Instant,
     wheel_zoom_delta: f64,
     selection_menu: SelectionMenuState,
     selection_pointer: Option<SelectionControl>,
@@ -746,6 +813,7 @@ impl ReaderDocument {
             history_forward_id,
             history_button_state: None,
             settings,
+            last_recent_sync: Instant::now(),
             wheel_zoom_delta: 0.0,
             selection_menu,
             selection_pointer: None,
@@ -1446,17 +1514,15 @@ impl ReaderDocument {
 
     fn choose_and_queue_book(&mut self) {
         if let Some(path) = choose_epub_file() {
-            self.queue_open_book(path, true);
+            self.queue_open_book(path, OpenDestination::SpawnWindow);
         }
     }
 
-    fn queue_open_book(&self, path: PathBuf, close_current: bool) {
+    fn queue_open_book(&self, path: PathBuf, destination: OpenDestination) {
         *PENDING_OPEN
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PendingOpen {
-            path,
-            close_current,
-        });
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(PendingOpen { path, destination });
         self.request_redraw();
     }
 
@@ -1480,7 +1546,7 @@ impl ReaderDocument {
             eprintln!("newepub: could not save recent books: {error:#}");
         }
         self.refresh_recent_menu();
-        self.queue_open_book(path, false);
+        self.queue_open_book(path, OpenDestination::ReplaceInWindow);
         true
     }
 
@@ -1829,6 +1895,18 @@ impl ReaderDocument {
         let doc: &mut BaseDocument = &mut self.inner;
         doc.scroll_by(root_id, scroll_x, scroll_y, ScrollBehavior::Instant);
     }
+
+    fn sync_recent_books_from_disk(&mut self) {
+        if self.last_recent_sync.elapsed() < RECENT_SYNC_THROTTLE {
+            return;
+        }
+        self.last_recent_sync = Instant::now();
+        if !self.settings.refresh_recent_books() {
+            return;
+        }
+        self.refresh_recent_menu();
+        self.request_redraw();
+    }
 }
 
 impl Document for ReaderDocument {
@@ -2142,6 +2220,7 @@ impl Document for ReaderDocument {
     }
 
     fn resolve_and_settle(&mut self, now: Timestamp, waker: Option<&Waker>) {
+        self.sync_recent_books_from_disk();
         self.apply_distraction_mode();
         self.apply_pinch_requests();
         self.sync_search_input();

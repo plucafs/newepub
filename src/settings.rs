@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-const SETTINGS_VERSION: u32 = 2;
+const SETTINGS_VERSION: u32 = 3;
 const MAX_RECENT_SEARCHES: usize = 10;
 pub(crate) const MAX_RECENT_BOOKS: usize = 30;
 
@@ -17,7 +17,7 @@ fn default_zoom() -> f32 {
 }
 
 fn default_line_length() -> u32 {
-    40
+    66
 }
 
 #[derive(Serialize, Deserialize)]
@@ -64,10 +64,7 @@ impl SettingsStore {
     }
 
     fn load_from(path: PathBuf) -> Self {
-        let file = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<SettingsFile>(&bytes).ok())
-            .unwrap_or_default();
+        let file = Self::read_file(&path).unwrap_or_default();
         let zoom = if file.zoom.is_finite() && file.zoom > 0.0 {
             file.zoom
         } else {
@@ -78,7 +75,7 @@ impl SettingsStore {
         } else {
             default_line_length()
         };
-        if file.version < SETTINGS_VERSION && line_length == 66 {
+        if file.version == 2 && line_length == 40 {
             line_length = default_line_length();
         }
         Self {
@@ -92,13 +89,33 @@ impl SettingsStore {
                 .collect(),
             zoom,
             line_length,
-            recent_books: file
-                .recent_books
-                .into_iter()
-                .filter(|path| !path.trim().is_empty())
-                .take(MAX_RECENT_BOOKS)
-                .collect(),
+            recent_books: sanitize_recent_books(file.recent_books),
         }
+    }
+
+    fn read_file(path: &Path) -> Option<SettingsFile> {
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<SettingsFile>(&bytes).ok())
+            .map(|mut file| {
+                file.recent_books = sanitize_recent_books(file.recent_books);
+                file
+            })
+    }
+
+    fn recent_books_from_disk(&self) -> Option<Vec<String>> {
+        Self::read_file(&self.path).map(|file| file.recent_books)
+    }
+
+    pub fn refresh_recent_books(&mut self) -> bool {
+        let Some(recent_books) = self.recent_books_from_disk() else {
+            return false;
+        };
+        if self.recent_books == recent_books {
+            return false;
+        }
+        self.recent_books = recent_books;
+        true
     }
 
     pub fn dark_mode(&self) -> bool {
@@ -118,7 +135,7 @@ impl SettingsStore {
             return Ok(());
         }
         self.line_length = line_length;
-        self.save()
+        self.save_preserving_disk_recent()
     }
 
     pub fn set_zoom(&mut self, zoom: f32) -> Result<()> {
@@ -126,7 +143,7 @@ impl SettingsStore {
             return Ok(());
         }
         self.zoom = zoom;
-        self.save()
+        self.save_preserving_disk_recent()
     }
 
     pub fn set_dark_mode(&mut self, dark_mode: bool) -> Result<()> {
@@ -134,7 +151,7 @@ impl SettingsStore {
             return Ok(());
         }
         self.dark_mode = dark_mode;
-        self.save()
+        self.save_preserving_disk_recent()
     }
 
     pub fn recent_searches(&self) -> &[String] {
@@ -146,27 +163,32 @@ impl SettingsStore {
     }
 
     pub fn add_recent_book(&mut self, path: &Path) -> Result<()> {
+        let mut recent_books = self
+            .recent_books_from_disk()
+            .unwrap_or_else(|| self.recent_books.clone());
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let key = canonical.to_string_lossy().into_owned();
-        if key.is_empty() {
+        if key.is_empty() || recent_books.first().is_some_and(|first| first == &key) {
+            self.recent_books = recent_books;
             return Ok(());
         }
-        if self.recent_books.first().is_some_and(|first| first == &key) {
-            return Ok(());
-        }
-        self.recent_books.retain(|existing| existing != &key);
-        self.recent_books.insert(0, key);
-        self.recent_books.truncate(MAX_RECENT_BOOKS);
+        recent_books.retain(|existing| existing != &key);
+        recent_books.insert(0, key);
+        recent_books.truncate(MAX_RECENT_BOOKS);
+        self.recent_books = recent_books;
         self.save()
     }
 
     pub fn remove_recent_book(&mut self, path: &Path) -> Result<()> {
+        let mut recent_books = self
+            .recent_books_from_disk()
+            .unwrap_or_else(|| self.recent_books.clone());
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let key = canonical.to_string_lossy().into_owned();
         let raw = path.to_string_lossy();
-        let previous_len = self.recent_books.len();
-        self.recent_books
-            .retain(|existing| existing != &key && existing != raw.as_ref());
+        let previous_len = recent_books.len();
+        recent_books.retain(|existing| existing != &key && existing != raw.as_ref());
+        self.recent_books = recent_books;
         if self.recent_books.len() == previous_len {
             return Ok(());
         }
@@ -188,10 +210,21 @@ impl SettingsStore {
         self.recent_searches.retain(|existing| existing != query);
         self.recent_searches.insert(0, query.to_string());
         self.recent_searches.truncate(MAX_RECENT_SEARCHES);
-        self.save()
+        self.save_preserving_disk_recent()
     }
 
     fn save(&self) -> Result<()> {
+        self.save_with_recent(self.recent_books.clone())
+    }
+
+    fn save_preserving_disk_recent(&self) -> Result<()> {
+        let recent_books = self
+            .recent_books_from_disk()
+            .unwrap_or_else(|| self.recent_books.clone());
+        self.save_with_recent(recent_books)
+    }
+
+    fn save_with_recent(&self, recent_books: Vec<String>) -> Result<()> {
         let parent = self
             .path
             .parent()
@@ -204,7 +237,7 @@ impl SettingsStore {
             recent_searches: self.recent_searches.clone(),
             zoom: self.zoom,
             line_length: self.line_length,
-            recent_books: self.recent_books.clone(),
+            recent_books,
         };
         let mut temp = tempfile::NamedTempFile::new_in(parent)
             .with_context(|| format!("creating temporary file in {}", parent.display()))?;
@@ -216,6 +249,14 @@ impl SettingsStore {
         })?;
         Ok(())
     }
+}
+
+fn sanitize_recent_books(books: Vec<String>) -> Vec<String> {
+    books
+        .into_iter()
+        .filter(|path| !path.trim().is_empty())
+        .take(MAX_RECENT_BOOKS)
+        .collect()
 }
 
 fn settings_path() -> PathBuf {
@@ -325,18 +366,47 @@ mod tests {
     }
 
     #[test]
-    fn persists_line_length_and_migrates_the_old_default() {
+    fn line_length_defaults_to_66_and_recovers_from_version_2() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config").join("settings.json");
         let store = SettingsStore::load_from(path.clone());
-        assert_eq!(store.line_length(), 40);
+        assert_eq!(store.line_length(), 66);
 
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, r#"{"version":1,"line_length":66}"#).unwrap();
-        assert_eq!(SettingsStore::load_from(path.clone()).line_length(), 40);
+        fs::write(&path, r#"{"version":2,"line_length":40}"#).unwrap();
+        assert_eq!(SettingsStore::load_from(path.clone()).line_length(), 66);
 
-        let mut migrated = SettingsStore::load_from(path.clone());
-        migrated.set_line_length(66).unwrap();
-        assert_eq!(SettingsStore::load_from(path).line_length(), 66);
+        let mut explicit = SettingsStore::load_from(path.clone());
+        explicit.set_line_length(40).unwrap();
+        assert_eq!(SettingsStore::load_from(path).line_length(), 40);
+    }
+
+    #[test]
+    fn syncs_and_merges_recent_books_across_windows() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config").join("settings.json");
+        let first = temp.path().join("first.epub");
+        let second = temp.path().join("second.epub");
+        fs::write(&first, b"epub").unwrap();
+        fs::write(&second, b"epub").unwrap();
+
+        let mut window_a = SettingsStore::load_from(path.clone());
+        let mut window_b = SettingsStore::load_from(path.clone());
+        let mut stale = SettingsStore::load_from(path.clone());
+        let mut synced = SettingsStore::load_from(path.clone());
+
+        window_a.add_recent_book(&first).unwrap();
+        window_b.add_recent_book(&second).unwrap();
+        assert_eq!(window_b.recent_books().len(), 2);
+        assert!(window_b.recent_books()[1].ends_with("first.epub"));
+
+        stale.set_dark_mode(true).unwrap();
+        let reloaded = SettingsStore::load_from(path.clone());
+        assert!(reloaded.dark_mode());
+        assert_eq!(reloaded.recent_books().len(), 2);
+
+        assert!(synced.refresh_recent_books());
+        assert_eq!(synced.recent_books(), reloaded.recent_books());
+        assert!(!synced.refresh_recent_books());
     }
 }
