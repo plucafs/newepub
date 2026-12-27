@@ -15,6 +15,7 @@ pub struct Session {
     page_path: PathBuf,
     entry_url: Url,
     window_title: String,
+    position_key: String,
 }
 
 impl Session {
@@ -29,12 +30,17 @@ impl Session {
         let page_path = epub::write_single_page(&book_dir, &book)?;
         let entry_url = Url::from_file_path(&page_path)
             .map_err(|_| anyhow::anyhow!("cannot turn the reading page into a file URL"))?;
+        let position_key = std::fs::canonicalize(epub_path)
+            .unwrap_or_else(|_| epub_path.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
 
         Ok(Self {
             _temp: temp,
             page_path,
             entry_url,
             window_title: format!("{} — Newepub", book.title),
+            position_key,
         })
     }
 
@@ -48,5 +54,9 @@ impl Session {
 
     pub fn window_title(&self) -> &str {
         &self.window_title
+    }
+
+    pub fn position_key(&self) -> &str {
+        &self.position_key
     }
 }

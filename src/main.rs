@@ -1,5 +1,6 @@
 mod app;
 mod epub;
+mod positions;
 mod reader;
 mod renderer;
 

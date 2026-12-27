@@ -29,6 +29,7 @@ use keyboard_types::{Key, NamedKey};
 use winit::dpi::LogicalSize;
 use winit::window::WindowAttributes;
 
+use crate::positions::PositionStore;
 use crate::reader::Session;
 
 const INITIAL_WIDTH: f64 = 1120.0;
@@ -58,7 +59,7 @@ pub fn run(session: Session) -> Result<()> {
             ..Default::default()
         },
     );
-    let document = ReaderDocument::new(document, proxy);
+    let document = ReaderDocument::new(document, proxy, session.position_key().to_string());
 
     let renderer = VelloWindowRenderer::new();
     let attributes = WindowAttributes::default()
@@ -81,6 +82,9 @@ struct ReaderDocument {
     scrollbar: ScrollbarState,
     autoscroll: Option<AutoscrollState>,
     last_autoscroll_tick: Instant,
+    positions: PositionStore,
+    position_key: String,
+    restore_scroll_y: Option<f64>,
 }
 
 #[derive(Default)]
@@ -100,9 +104,11 @@ struct AutoscrollState {
 }
 
 impl ReaderDocument {
-    fn new(inner: HtmlDocument, proxy: BlitzShellProxy) -> Self {
+    fn new(inner: HtmlDocument, proxy: BlitzShellProxy, position_key: String) -> Self {
         let thumb_id = inner.get_element_by_id("newepub-scrollbar-thumb");
         let indicator_id = inner.get_element_by_id("newepub-autoscroll-indicator");
+        let positions = PositionStore::load();
+        let restore_scroll_y = Some(positions.scroll_y(&position_key));
         Self {
             inner,
             proxy,
@@ -111,6 +117,9 @@ impl ReaderDocument {
             scrollbar: ScrollbarState::default(),
             autoscroll: None,
             last_autoscroll_tick: Instant::now(),
+            positions,
+            position_key,
+            restore_scroll_y,
         }
     }
 
@@ -461,7 +470,25 @@ impl Document for ReaderDocument {
             settle_passes += 1;
         }
 
+        if let Some(target) = self.restore_scroll_y.take() {
+            let max_scroll = self.max_viewport_scroll().1;
+            let target = target.clamp(0.0, max_scroll);
+            let current = self.inner.viewport_scroll();
+            if (current.y - target).abs() > 0.05 {
+                self.scroll_viewport_to(current.x, target);
+            }
+        }
         self.update_scrollbar();
+    }
+}
+
+impl Drop for ReaderDocument {
+    fn drop(&mut self) {
+        if self.restore_scroll_y.is_some() {
+            return;
+        }
+        let scroll_y = self.inner.viewport_scroll().y;
+        let _ = self.positions.record(&self.position_key, scroll_y);
     }
 }
 

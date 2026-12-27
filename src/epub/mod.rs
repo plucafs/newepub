@@ -251,6 +251,14 @@ const READER_BASE_CSS: &str = r#"
 html {
   padding-right: 12px !important;
 }
+body[data-newepub-book="true"] {
+  box-sizing: content-box !important;
+  max-width: 66ch !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+  padding-left: 24px !important;
+  padding-right: 24px !important;
+}
 section[data-newepub-chapter] {
   display: block;
 }
@@ -972,5 +980,6 @@ mod tests {
             "the shared stylesheet link must be deduplicated"
         );
         assert!(page.contains("section[data-newepub-chapter]"));
+        assert!(page.contains("max-width: 66ch"));
     }
 }
