@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Newepub
+GenericName=EPUB Reader
+Comment=Read EPUB books
+Exec=newepub %f
+Icon=newepub
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/epub+zip;
+StartupNotify=true

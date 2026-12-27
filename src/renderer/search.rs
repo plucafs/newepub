@@ -5,7 +5,7 @@
 //! layout-neutral `<newepub-find>` elements, and owns the find-bar state.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use blitz_dom::traversal::TreeTraverser;
 use blitz_dom::{Attribute, BaseDocument, LocalName, NodeId, QualName, ns, qual_name};
@@ -21,7 +21,12 @@ pub const FIND_NEXT_ID: &str = "newepub-find-next";
 pub const FIND_CASE_ID: &str = "newepub-find-case";
 pub const FIND_WORD_ID: &str = "newepub-find-word";
 pub const FIND_CLOSE_ID: &str = "newepub-find-close";
+pub const FIND_CANCEL_ID: &str = "newepub-find-cancel";
+pub const FIND_HISTORY_ID: &str = "newepub-find-history";
+pub const FIND_HISTORY_POPUP_ID: &str = "newepub-find-history-popup";
+pub const FIND_HISTORY_ITEM_PREFIX: &str = "newepub-find-history-item-";
 pub const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
+const SEARCH_SLICE: Duration = Duration::from_millis(8);
 
 const SKIP_TAGS: &[&str] = &[
     "script", "style", "noscript", "template", "textarea", "title", "head", "meta", "link", "base",
@@ -35,6 +40,10 @@ pub enum FindControl {
     Case,
     Word,
     Close,
+    Cancel,
+    History,
+    HistoryPopup,
+    HistoryItem,
     Bar,
 }
 
@@ -44,7 +53,12 @@ pub struct SearchState {
     count_id: Option<NodeId>,
     case_id: Option<NodeId>,
     word_id: Option<NodeId>,
+    cancel_id: Option<NodeId>,
+    history_popup_id: Option<NodeId>,
     open: bool,
+    history_open: bool,
+    cancel_visible: bool,
+    job: Option<SearchJob>,
     last_input: String,
     query: String,
     pending_query: Option<String>,
@@ -73,6 +87,17 @@ struct IndexUnit {
 struct TextIndex {
     text: String,
     units: Vec<IndexUnit>,
+}
+
+struct SearchJob {
+    query: String,
+    case_sensitive: bool,
+    whole_word: bool,
+    sections: Vec<NodeId>,
+    next_section: usize,
+    index: TextIndex,
+    previous_block: Option<NodeId>,
+    last_was_space: bool,
 }
 
 #[derive(Default)]
@@ -113,7 +138,12 @@ impl SearchState {
             count_id: doc.get_element_by_id(FIND_COUNT_ID),
             case_id: doc.get_element_by_id(FIND_CASE_ID),
             word_id: doc.get_element_by_id(FIND_WORD_ID),
+            cancel_id: doc.get_element_by_id(FIND_CANCEL_ID),
+            history_popup_id: doc.get_element_by_id(FIND_HISTORY_POPUP_ID),
             open: false,
+            history_open: false,
+            cancel_visible: false,
+            job: None,
             last_input: String::new(),
             query: String::new(),
             pending_query: None,
@@ -141,6 +171,7 @@ impl SearchState {
 
     pub fn open(&mut self, doc: &mut BaseDocument) {
         if self.open {
+            self.hide_history(doc);
             self.focus_input(doc);
             self.flush_pending_query(doc);
             return;
@@ -163,6 +194,9 @@ impl SearchState {
         }
         self.open = false;
         self.pending_query = None;
+        self.job = None;
+        self.hide_cancel(doc);
+        self.hide_history(doc);
         self.clear_highlights(doc);
         self.active = -1;
         self.pending_scroll = false;
@@ -175,6 +209,32 @@ impl SearchState {
         doc.clear_focus();
     }
 
+    pub fn current_query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn is_history_open(&self) -> bool {
+        self.history_open
+    }
+
+    pub fn cancel_active_search(&mut self, doc: &mut BaseDocument) {
+        let had_pending = self.pending_query.take().is_some();
+        let had_job = self.job.take().is_some();
+        self.hide_cancel(doc);
+        if had_job || had_pending {
+            self.active = -1;
+            self.matches.clear();
+            self.pending_scroll = false;
+            let text = if self.query.is_empty() {
+                ""
+            } else {
+                "Cancelled"
+            };
+            self.last_count_text = text.to_string();
+            set_element_text(doc, self.count_id, text);
+        }
+    }
+
     pub fn focus_input(&mut self, doc: &mut BaseDocument) {
         let Some(input_id) = self.input_id else {
             return;
@@ -184,8 +244,8 @@ impl SearchState {
     }
 
     /// Read input and mark a debounced query change. Does not mutate the book
-    /// until `flush_pending_query` runs after the debounce delay.
-    pub fn sync_input(&mut self, doc: &BaseDocument) -> bool {
+    /// until the debounce timer fires.
+    pub fn sync_input(&mut self, doc: &mut BaseDocument) -> bool {
         if !self.open {
             return false;
         }
@@ -194,6 +254,15 @@ impl SearchState {
             return false;
         }
         self.last_input = raw;
+        self.hide_history(doc);
+        if self.job.take().is_some() {
+            self.hide_cancel(doc);
+            self.matches.clear();
+            self.active = -1;
+            self.pending_scroll = false;
+            self.last_count_text.clear();
+            set_element_text(doc, self.count_id, "");
+        }
         let normalized = normalize_query(&self.last_input);
         self.pending_query = if normalized == self.query {
             None
@@ -215,6 +284,97 @@ impl SearchState {
         self.query = query;
         self.rebuild(doc);
         true
+    }
+
+    /// Begin a debounced query as a progressive search that yields between frames.
+    pub fn start_pending_progressive(&mut self, doc: &mut BaseDocument) -> bool {
+        let Some(query) = self.pending_query.take() else {
+            return false;
+        };
+        self.query = query;
+        self.hide_history(doc);
+        self.job = None;
+        self.hide_cancel(doc);
+        self.clear_highlights(doc);
+        self.dirty = false;
+        self.pending_scroll = false;
+        self.active = -1;
+
+        if self.query.is_empty() {
+            self.update_count(doc);
+            return true;
+        }
+
+        let sections = chapter_sections(doc);
+        if sections.is_empty() {
+            self.update_count(doc);
+            return true;
+        }
+        let total = sections.len();
+        self.job = Some(SearchJob {
+            query: self.query.clone(),
+            case_sensitive: self.case_sensitive,
+            whole_word: self.whole_word,
+            sections,
+            next_section: 0,
+            index: TextIndex {
+                text: String::new(),
+                units: Vec::new(),
+            },
+            previous_block: None,
+            last_was_space: true,
+        });
+        self.show_searching(doc, 0, total);
+        true
+    }
+
+    /// Process part of the active progressive search. Returns true while more
+    /// frames are needed.
+    pub fn step_progressive_search(&mut self, doc: &mut BaseDocument) -> bool {
+        if self.job.is_none() {
+            return false;
+        }
+        self.style_cache.prepare(doc);
+        let started = Instant::now();
+        let (done, processed, total) = {
+            let job = self.job.as_mut().expect("checked above");
+            loop {
+                if job.next_section >= job.sections.len() {
+                    break;
+                }
+                let section_id = job.sections[job.next_section];
+                append_section_to_index(
+                    doc,
+                    &mut self.style_cache,
+                    section_id,
+                    &mut job.index,
+                    &mut job.previous_block,
+                    &mut job.last_was_space,
+                );
+                job.next_section += 1;
+                if started.elapsed() >= SEARCH_SLICE {
+                    break;
+                }
+            }
+            (
+                job.next_section >= job.sections.len(),
+                job.next_section,
+                job.sections.len(),
+            )
+        };
+
+        if !done {
+            self.show_searching(doc, processed, total);
+            return true;
+        }
+
+        let job = self.job.take().expect("job still present");
+        self.hide_cancel(doc);
+        self.query = job.query;
+        self.case_sensitive = job.case_sensitive;
+        self.whole_word = job.whole_word;
+        self.apply_index_results(doc, job.index);
+        false
     }
 
     pub fn toggle_case(&mut self, doc: &mut BaseDocument) {
@@ -243,7 +403,7 @@ impl SearchState {
         if let Some(query) = self.pending_query.take() {
             self.query = query;
             self.rebuild(doc);
-        } else if self.dirty {
+        } else if self.job.is_some() || self.dirty {
             self.rebuild(doc);
         }
         if self.matches.is_empty() {
@@ -266,6 +426,9 @@ impl SearchState {
     }
 
     pub fn rebuild(&mut self, doc: &mut BaseDocument) {
+        self.job = None;
+        self.hide_cancel(doc);
+        self.hide_history(doc);
         self.clear_highlights(doc);
         self.dirty = false;
         self.pending_scroll = false;
@@ -278,6 +441,10 @@ impl SearchState {
 
         self.style_cache.prepare(doc);
         let index = build_text_index(doc, &mut self.style_cache);
+        self.apply_index_results(doc, index);
+    }
+
+    fn apply_index_results(&mut self, doc: &mut BaseDocument, index: TextIndex) {
         let raw_matches = match_query(&index, &self.query, self.case_sensitive, self.whole_word);
         let mut plans = Vec::new();
         for (start, end) in raw_matches {
@@ -301,6 +468,112 @@ impl SearchState {
         self.active = active_idx as i32;
         self.pending_scroll = true;
         self.update_count(doc);
+    }
+
+    fn show_searching(&mut self, doc: &mut BaseDocument, processed: usize, total: usize) {
+        let text = format!("Searching… {processed}/{total}");
+        if text != self.last_count_text {
+            self.last_count_text = text.clone();
+            set_element_text(doc, self.count_id, &text);
+        }
+        if !self.cancel_visible {
+            self.cancel_visible = true;
+            if let Some(cancel_id) = self.cancel_id {
+                doc.set_style_property(cancel_id, "display", "inline-flex");
+            }
+        }
+    }
+
+    fn hide_cancel(&mut self, doc: &mut BaseDocument) {
+        if !self.cancel_visible {
+            return;
+        }
+        self.cancel_visible = false;
+        if let Some(cancel_id) = self.cancel_id {
+            doc.set_style_property(cancel_id, "display", "none");
+        }
+    }
+
+    pub fn toggle_history(&mut self, doc: &mut BaseDocument, recent: &[String]) {
+        if self.history_open {
+            self.hide_history(doc);
+        } else {
+            self.show_history(doc, recent);
+        }
+    }
+
+    pub fn hide_history(&mut self, doc: &mut BaseDocument) {
+        if !self.history_open {
+            return;
+        }
+        self.history_open = false;
+        if let Some(popup_id) = self.history_popup_id {
+            doc.set_style_property(popup_id, "display", "none");
+        }
+    }
+
+    fn show_history(&mut self, doc: &mut BaseDocument, recent: &[String]) {
+        let Some(popup_id) = self.history_popup_id else {
+            return;
+        };
+        {
+            let mut mutations = doc.mutate();
+            mutations.remove_and_drop_all_children(popup_id);
+            if recent.is_empty() {
+                let empty = mutations.create_element(
+                    QualName::new(None, ns!(html), LocalName::from("div")),
+                    vec![Attribute {
+                        name: qual_name!("id"),
+                        value: "newepub-find-history-empty".to_string(),
+                    }],
+                );
+                let text = mutations.create_text_node("No recent searches");
+                mutations.append_children(empty, &[text]);
+                mutations.append_children(popup_id, &[empty]);
+            } else {
+                for (index, query) in recent.iter().enumerate() {
+                    let item = mutations.create_element(
+                        QualName::new(None, ns!(html), LocalName::from("button")),
+                        vec![
+                            Attribute {
+                                name: qual_name!("id"),
+                                value: format!("{FIND_HISTORY_ITEM_PREFIX}{index}"),
+                            },
+                            Attribute {
+                                name: qual_name!("type"),
+                                value: "button".to_string(),
+                            },
+                            Attribute {
+                                name: qual_name!("class"),
+                                value: "newepub-find-history-item".to_string(),
+                            },
+                        ],
+                    );
+                    let text = mutations.create_text_node(query);
+                    mutations.append_children(item, &[text]);
+                    mutations.append_children(popup_id, &[item]);
+                }
+            }
+            mutations.flush();
+        }
+        doc.set_style_property(popup_id, "display", "block");
+        self.history_open = true;
+    }
+
+    pub fn apply_history_query(&mut self, doc: &mut BaseDocument, query: &str) {
+        let Some(input_id) = self.input_id else {
+            return;
+        };
+        let _ = doc.set_focus_to(input_id);
+        doc.with_text_input(input_id, |mut driver| {
+            driver.select_all();
+            driver.insert_or_replace_selection(query);
+        });
+        self.last_input = query.to_string();
+        self.query = normalize_query(query);
+        self.pending_query = None;
+        self.hide_history(doc);
+        self.rebuild(doc);
     }
 
     /// Scroll the active match into view. Must be called after layout has been
@@ -422,19 +695,40 @@ pub fn control_at(doc: &BaseDocument, x: f32, y: f32) -> Option<FindControl> {
     while let Some(node_id) = current {
         let node = doc.get_node(node_id)?;
         if let Some(id) = node.attr(blitz_dom::local_name!("id")) {
-            let control = match id {
-                FIND_INPUT_ID => Some(FindControl::Input),
-                FIND_PREV_ID => Some(FindControl::Prev),
-                FIND_NEXT_ID => Some(FindControl::Next),
-                FIND_CASE_ID => Some(FindControl::Case),
-                FIND_WORD_ID => Some(FindControl::Word),
-                FIND_CLOSE_ID => Some(FindControl::Close),
-                FIND_BAR_ID => Some(FindControl::Bar),
-                _ => None,
+            let control = if id.starts_with(FIND_HISTORY_ITEM_PREFIX) {
+                Some(FindControl::HistoryItem)
+            } else {
+                match id {
+                    FIND_INPUT_ID => Some(FindControl::Input),
+                    FIND_PREV_ID => Some(FindControl::Prev),
+                    FIND_NEXT_ID => Some(FindControl::Next),
+                    FIND_CASE_ID => Some(FindControl::Case),
+                    FIND_WORD_ID => Some(FindControl::Word),
+                    FIND_CLOSE_ID => Some(FindControl::Close),
+                    FIND_CANCEL_ID => Some(FindControl::Cancel),
+                    FIND_HISTORY_ID => Some(FindControl::History),
+                    FIND_HISTORY_POPUP_ID => Some(FindControl::HistoryPopup),
+                    FIND_BAR_ID => Some(FindControl::Bar),
+                    _ => None,
+                }
             };
             if control.is_some() {
                 return control;
             }
+        }
+        current = node.parent;
+    }
+    None
+}
+
+pub fn history_item_index_at(doc: &BaseDocument, x: f32, y: f32) -> Option<usize> {
+    let mut current = doc.element_from_point(x, y);
+    while let Some(node_id) = current {
+        let node = doc.get_node(node_id)?;
+        if let Some(id) = node.attr(blitz_dom::local_name!("id"))
+            && let Some(index) = id.strip_prefix(FIND_HISTORY_ITEM_PREFIX)
+        {
+            return index.parse().ok();
         }
         current = node.parent;
     }
@@ -461,71 +755,91 @@ fn normalize_query(raw: &str) -> String {
     result
 }
 
+fn chapter_sections(doc: &BaseDocument) -> Vec<NodeId> {
+    doc.query_selector_all("section[data-newepub-chapter]")
+        .map(|sections| sections.into_iter().collect())
+        .unwrap_or_default()
+}
+
 fn build_text_index(doc: &BaseDocument, cache: &mut SearchStyleCache) -> TextIndex {
     let mut index = TextIndex {
         text: String::new(),
         units: Vec::new(),
     };
-    let Ok(sections) = doc.query_selector_all("section[data-newepub-chapter]") else {
-        return index;
-    };
-    let mut previous_block: Option<NodeId> = None;
+    let mut previous_block = None;
     let mut last_was_space = true;
+    for section_id in chapter_sections(doc) {
+        append_section_to_index(
+            doc,
+            cache,
+            section_id,
+            &mut index,
+            &mut previous_block,
+            &mut last_was_space,
+        );
+    }
+    index
+}
 
-    for section_id in sections {
-        let traverser = TreeTraverser::new_with_root(doc, section_id);
-        for node_id in traverser {
-            let Some(node) = doc.get_node(node_id) else {
-                continue;
-            };
-            let Some(text) = node.text_data() else {
-                continue;
-            };
-            if text.content.is_empty() {
-                continue;
+fn append_section_to_index(
+    doc: &BaseDocument,
+    cache: &mut SearchStyleCache,
+    section_id: NodeId,
+    index: &mut TextIndex,
+    previous_block: &mut Option<NodeId>,
+    last_was_space: &mut bool,
+) {
+    let traverser = TreeTraverser::new_with_root(doc, section_id);
+    for node_id in traverser {
+        let Some(node) = doc.get_node(node_id) else {
+            continue;
+        };
+        let Some(text) = node.text_data() else {
+            continue;
+        };
+        if text.content.is_empty() {
+            continue;
+        }
+        let Some(parent_id) = node.parent else {
+            continue;
+        };
+        if !element_is_visible(doc, cache, parent_id, section_id) {
+            continue;
+        }
+        let block = block_for(doc, cache, parent_id, section_id);
+        if *previous_block != Some(block) {
+            if previous_block.is_some() {
+                index.text.push('\0');
             }
-            let Some(parent_id) = node.parent else {
-                continue;
-            };
-            if !element_is_visible(doc, cache, parent_id, section_id) {
-                continue;
-            }
-            let block = block_for(doc, cache, parent_id, section_id);
-            if previous_block != Some(block) {
-                if previous_block.is_some() {
-                    index.text.push('\0');
-                }
-                previous_block = Some(block);
-                last_was_space = true;
-            }
+            *previous_block = Some(block);
+            *last_was_space = true;
+        }
 
-            for (offset, ch) in text.content.char_indices() {
-                let is_whitespace = matches!(ch, '\t' | '\n' | '\r' | '\x0c' | ' ');
-                if is_whitespace {
-                    if !last_was_space && !index.text.ends_with('\0') && !index.text.is_empty() {
-                        index.units.push(IndexUnit {
-                            index_byte: index.text.len(),
-                            node_id,
-                            node_byte: offset,
-                            char_len: ch.len_utf8(),
-                        });
-                        index.text.push(' ');
-                        last_was_space = true;
-                    }
-                } else {
+        for (offset, ch) in text.content.char_indices() {
+            let is_whitespace = matches!(ch, '\t' | '\n' | '\r' | '\x0c' | ' ');
+            if is_whitespace {
+                if !*last_was_space && !index.text.ends_with('\0') && !index.text.is_empty() {
                     index.units.push(IndexUnit {
                         index_byte: index.text.len(),
                         node_id,
                         node_byte: offset,
                         char_len: ch.len_utf8(),
                     });
-                    index.text.push(ch);
-                    last_was_space = false;
+                    index.text.push(' ');
+                    *last_was_space = true;
                 }
+            } else {
+                index.units.push(IndexUnit {
+                    index_byte: index.text.len(),
+                    node_id,
+                    node_byte: offset,
+                    char_len: ch.len_utf8(),
+                });
+                index.text.push(ch);
+                *last_was_space = false;
             }
         }
     }
-    index
 }
 
 fn style_value(
@@ -897,12 +1211,15 @@ mod tests {
                 <div id="newepub-find-bar">
                     <input id="newepub-find-input" type="text">
                     <span id="newepub-find-count"></span>
+                    <button id="newepub-find-cancel"></button>
+                    <button id="newepub-find-history"></button>
                     <button id="newepub-find-prev"></button>
                     <button id="newepub-find-next"></button>
                     <button id="newepub-find-case" class="newepub-find-toggle"></button>
                     <button id="newepub-find-word" class="newepub-find-toggle"></button>
                     <button id="newepub-find-close"></button>
                 </div>
+                <div id="newepub-find-history-popup"></div>
             </body></html>"#,
             DocumentConfig {
                 viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
@@ -986,12 +1303,59 @@ mod tests {
         doc.with_text_input(input_id, |mut driver| {
             driver.insert_or_replace_selection("lan");
         });
-        assert!(search.sync_input(&doc));
+        assert!(search.sync_input(&mut doc));
         assert!(search.has_pending());
         assert!(search.matches.is_empty());
         assert_eq!(count_text(&doc), "");
 
         assert!(search.flush_pending_query(&mut doc));
+        assert_eq!(search.matches.len(), 4);
+        assert_eq!(count_text(&doc), "1 of 4");
+        search.close(&mut doc);
+    }
+
+    #[test]
+    fn progressive_search_shows_progress_and_can_be_cancelled() {
+        let mut doc = document();
+        doc.resolve_at_time_origin();
+        let mut search = SearchState::new(&doc);
+        search.open(&mut doc);
+        let input_id = doc.get_element_by_id(FIND_INPUT_ID).unwrap();
+        doc.with_text_input(input_id, |mut driver| {
+            driver.insert_or_replace_selection("lantern");
+        });
+        assert!(search.sync_input(&mut doc));
+        assert!(search.start_pending_progressive(&mut doc));
+        assert_eq!(count_text(&doc), "Searching… 0/2");
+        while search.step_progressive_search(&mut doc) {}
+        assert_eq!(search.matches.len(), 4);
+        assert_eq!(count_text(&doc), "1 of 4");
+
+        doc.with_text_input(input_id, |mut driver| {
+            driver.select_all();
+            driver.insert_or_replace_selection("lanterns");
+        });
+        assert!(search.sync_input(&mut doc));
+        assert!(search.start_pending_progressive(&mut doc));
+        search.cancel_active_search(&mut doc);
+        assert!(search.matches.is_empty());
+        assert_eq!(count_text(&doc), "Cancelled");
+        search.close(&mut doc);
+    }
+
+    #[test]
+    fn populates_and_applies_recent_search_history() {
+        let mut doc = document();
+        doc.resolve_at_time_origin();
+        let mut search = SearchState::new(&doc);
+        search.open(&mut doc);
+        let recent = vec!["keeper".to_string(), "lantern".to_string()];
+        search.toggle_history(&mut doc, &recent);
+        assert!(search.is_history_open());
+        assert_eq!(history_item_index_at(&doc, -1.0, -1.0), None);
+
+        search.apply_history_query(&mut doc, "lantern");
+        assert!(!search.is_history_open());
         assert_eq!(search.matches.len(), 4);
         assert_eq!(count_text(&doc), "1 of 4");
         search.close(&mut doc);

@@ -12,6 +12,24 @@ The first build compiles Servo and takes several minutes. A release build is fas
 cargo run --release -- samples/lantern.epub
 ```
 
+## Install and desktop integration
+
+Newepub can be packaged as an AppImage with `cargo appimage` and registered as the default EPUB handler:
+
+```sh
+./scripts/install.sh
+```
+
+The script builds the AppImage, installs it under `~/.local/bin/newepub.AppImage`, installs the `.desktop` entry and icon, refreshes the desktop database, and registers `application/epub+zip` with `xdg-mime`. This also makes Newepub appear in file managers' **Open With** menus.
+
+Prerequisites are `cargo-appimage` and `appimagetool`:
+
+```sh
+cargo install cargo-appimage
+```
+
+Use `./scripts/install.sh --appimage path/to/newepub.AppImage` to install an existing build, `--prefix DIR` for another install prefix, or `--uninstall` to remove the integration.
+
 ## What it does
 
 - Opens an EPUB passed on the command line, parses its container/package/spine, and merges every reading-order chapter into **one continuous reading page**.
@@ -25,6 +43,7 @@ cargo run --release -- samples/lantern.epub
   - Esc closes the bar and removes every highlight.
 - Toolbar previous/next buttons jump between chapters inside the same page; the chapter indicator follows your scroll position.
 - Cross-chapter links, footnote links, and fragment links move within the merged book. External links do not leave the reader.
+- **File → Open** (`Ctrl+O`) opens the native file picker filtered to EPUB files and validates the `.epub` extension.
 - Closes cleanly when the window is closed.
 
 ## Scope and current limitations

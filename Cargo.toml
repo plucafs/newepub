@@ -18,6 +18,7 @@ data-url = "0.3"
 lol_html = "3.0.3"
 percent-encoding = "2"
 regex = "1"
+rfd = "0.17.2"
 roxmltree = "0.21.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -25,6 +26,31 @@ tempfile = "3"
 url = "2"
 winit = "=0.31.0-beta.5"
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[package.metadata.appimage]
+desktop_entry = "data/newepub.desktop"
+icon = "data/newepub.png"
+auto_link = true
+auto_link_exclude_list = [
+    "libc.so*",
+    "libm.so*",
+    "libdl.so*",
+    "libpthread.so*",
+    "librt.so*",
+    "libresolv.so*",
+    "libutil.so*",
+    "libnsl.so*",
+    "ld-linux*",
+    "libgcc_s.so*",
+    "libGL.so*",
+    "libEGL.so*",
+    "libGLX.so*",
+    "libGLdispatch.so*",
+    "libOpenGL.so*",
+    "libdrm.so*",
+    "libgbm.so*",
+    "libvulkan.so*",
+]
 
 [profile.dev]
 # Servo and its dependencies are very slow without optimisation; optimise them

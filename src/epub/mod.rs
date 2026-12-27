@@ -262,6 +262,13 @@ body[data-newepub-book="true"] {
 }
 section[data-newepub-chapter] {
   display: block;
+  touch-action: pan-x pan-y;
+}
+html[data-newepub-distraction="true"] body[data-newepub-book="true"] {
+  padding-top: 16px !important;
+}
+html[data-newepub-chrome-hidden="true"] #newepub-menubar {
+  display: none;
 }
 #newepub-scrollbar {
   position: fixed;
@@ -362,6 +369,126 @@ section[data-newepub-chapter] {
   font: 600 13px/1 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
 #newepub-find-bar button:hover { background: rgba(0, 0, 0, 0.07); }
+#newepub-find-cancel {
+  display: none;
+  width: auto !important;
+  padding: 0 7px !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+}
+#newepub-find-history-popup {
+  display: none;
+  position: fixed;
+  top: 86px;
+  right: 24px;
+  z-index: 2147483645;
+  box-sizing: border-box;
+  width: 280px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 4px 0;
+  border: 1px solid rgba(0, 0, 0, 0.2);
+  background: #fcfcfc;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+  color: #242424;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 13px;
+}
+#newepub-find-history-popup button {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 7px 12px;
+  border: 0;
+  background: transparent;
+  color: #242424;
+  text-align: left;
+  font: inherit;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+#newepub-find-history-popup button:hover { background: rgba(0, 0, 0, 0.07); }
+#newepub-find-history-empty {
+  padding: 8px 12px;
+  color: #808080;
+  font-size: 12px;
+}
+#newepub-selection-menu {
+  display: none;
+  position: fixed;
+  z-index: 2147483645;
+  min-width: 136px;
+  padding: 4px 0;
+  border: 1px solid rgba(0, 0, 0, 0.22);
+  background: #fcfcfc;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+  color: #242424;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 13px;
+}
+#newepub-selection-menu button {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 28px;
+  padding: 0 14px;
+  border: 0;
+  background: transparent;
+  color: #242424;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+#newepub-selection-menu button:hover { background: rgba(0, 0, 0, 0.08); }
+#newepub-note-popover {
+  display: none;
+  position: fixed;
+  right: 28px;
+  bottom: 24px;
+  z-index: 2147483644;
+  box-sizing: border-box;
+  width: 460px;
+  max-width: calc(100% - 56px);
+  max-height: 46vh;
+  overflow-y: auto;
+  padding: 10px 14px 14px;
+  border: 1px solid rgba(0, 0, 0, 0.24);
+  background: #fcfaf4;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.26);
+  color: #242424;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+}
+#newepub-note-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.12);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #666666;
+}
+#newepub-note-actions { display: flex; align-items: center; gap: 6px; }
+#newepub-note-popover button {
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid rgba(0, 0, 0, 0.16);
+  background: #f2f2f2;
+  color: #222222;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+#newepub-note-popover button:hover { background: #e4e4e4; }
+#newepub-note-body { color: inherit; }
 #newepub-find-case, #newepub-find-word { width: 30px !important; }
 #newepub-find-case.is-active, #newepub-find-word.is-active {
   border-color: #a8a8a8;
@@ -418,6 +545,7 @@ section[data-newepub-chapter] {
   background: rgba(0, 0, 0, 0.07);
   outline: none;
 }
+#newepub-menu-file-popup,
 #newepub-menu-view-popup,
 #newepub-menu-edit-popup {
   display: none;
@@ -431,8 +559,10 @@ section[data-newepub-chapter] {
   background: #f7f7f7;
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.24);
 }
-#newepub-menu-view-popup { left: 48px; min-width: 236px; }
-#newepub-menu-edit-popup { left: 4px; min-width: 210px; }
+#newepub-menu-file-popup { left: 84px; min-width: 190px; }
+#newepub-menu-edit-popup { left: 130px; min-width: 210px; }
+#newepub-menu-view-popup { left: 172px; min-width: 236px; }
+#newepub-menu-file-popup button,
 #newepub-menu-view-popup button,
 #newepub-menu-edit-popup button {
   display: flex;
@@ -446,8 +576,24 @@ section[data-newepub-chapter] {
   color: #1f1f1f;
   text-align: left;
 }
+#newepub-menu-file-popup button:hover,
 #newepub-menu-view-popup button:hover,
 #newepub-menu-edit-popup button:hover { background: rgba(0, 0, 0, 0.09); }
+#newepub-menubar button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+#newepub-menubar button:disabled:hover {
+  border-color: transparent;
+  background: transparent;
+}
+.newepub-menu-vsep {
+  display: inline-block;
+  width: 1px;
+  height: 18px;
+  margin: 0 5px;
+  background: rgba(0, 0, 0, 0.16);
+}
 #newepub-menu-dark.is-active { color: #111111; font-weight: 600; }
 .newepub-menu-shortcut {
   margin-left: 28px;
@@ -492,19 +638,27 @@ html.newepub-dark #newepub-menubar button:focus-visible {
   border-color: rgba(255, 255, 255, 0.18);
   background: rgba(255, 255, 255, 0.1);
 }
+html.newepub-dark #newepub-menu-file-popup,
 html.newepub-dark #newepub-menu-view-popup,
 html.newepub-dark #newepub-menu-edit-popup {
   border-color: rgba(0, 0, 0, 0.8);
   background: #303030;
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.5);
 }
+html.newepub-dark #newepub-menu-file-popup button,
 html.newepub-dark #newepub-menu-view-popup button,
 html.newepub-dark #newepub-menu-edit-popup button { color: #e6e6e6; }
+html.newepub-dark #newepub-menu-file-popup button:hover,
 html.newepub-dark #newepub-menu-view-popup button:hover,
 html.newepub-dark #newepub-menu-edit-popup button:hover { background: rgba(255, 255, 255, 0.1); }
 html.newepub-dark #newepub-menu-dark.is-active { color: #ffffff; }
 html.newepub-dark .newepub-menu-shortcut { color: #a0a0a0; }
 html.newepub-dark .newepub-menu-sep { background: rgba(255, 255, 255, 0.16); }
+html.newepub-dark .newepub-menu-vsep { background: rgba(255, 255, 255, 0.2); }
+html.newepub-dark #newepub-menubar button:disabled:hover {
+  border-color: transparent;
+  background: transparent;
+}
 html.newepub-dark #newepub-find-bar {
   border-color: rgba(255, 255, 255, 0.16);
   background: #282828;
@@ -513,6 +667,39 @@ html.newepub-dark #newepub-find-bar {
 }
 html.newepub-dark #newepub-find-input { color: #e6e6e6; }
 html.newepub-dark #newepub-find-count { color: #a8a8a8; }
+html.newepub-dark #newepub-find-history-popup {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: #282828;
+  color: #e6e6e6;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+}
+html.newepub-dark #newepub-find-history-popup button { color: #e6e6e6; }
+html.newepub-dark #newepub-find-history-popup button:hover { background: rgba(255, 255, 255, 0.1); }
+html.newepub-dark #newepub-find-history-empty { color: #9c9c9c; }
+html.newepub-dark #newepub-selection-menu {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: #282828;
+  color: #e6e6e6;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+}
+html.newepub-dark #newepub-selection-menu button { color: #e6e6e6; }
+html.newepub-dark #newepub-selection-menu button:hover { background: rgba(255, 255, 255, 0.1); }
+html.newepub-dark #newepub-note-popover {
+  border-color: rgba(255, 255, 255, 0.18);
+  background: #2a2a2a;
+  color: #e6e6e6;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+}
+html.newepub-dark #newepub-note-header {
+  border-bottom-color: rgba(255, 255, 255, 0.16);
+  color: #b8b8b8;
+}
+html.newepub-dark #newepub-note-popover button {
+  border-color: rgba(255, 255, 255, 0.18);
+  background: #3a3a3a;
+  color: #e6e6e6;
+}
+html.newepub-dark #newepub-note-popover button:hover { background: #4a4a4a; }
 html.newepub-dark #newepub-find-bar button { color: #e6e6e6; }
 html.newepub-dark #newepub-find-bar button:hover { background: rgba(255, 255, 255, 0.1); }
 html.newepub-dark #newepub-find-case.is-active,
@@ -536,6 +723,8 @@ const SCROLLBAR_HTML: &str = concat!(
     r#"<div id="newepub-find-bar" role="search" aria-label="Find in book">"#,
     r#"<input id="newepub-find-input" type="text" placeholder="Find in book" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Find in book">"#,
     r#"<span id="newepub-find-count" aria-live="polite"></span>"#,
+    r#"<button id="newepub-find-cancel" type="button" title="Cancel search" aria-label="Cancel search">Cancel</button>"#,
+    r#"<button id="newepub-find-history" type="button" title="Recent searches" aria-label="Recent searches">&#9663;</button>"#,
     r#"<button id="newepub-find-prev" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">&#8593;</button>"#,
     r#"<button id="newepub-find-next" type="button" title="Next match (Enter)" aria-label="Next match">&#8595;</button>"#,
     r#"<span class="newepub-find-sep" aria-hidden="true"></span>"#,
@@ -544,6 +733,15 @@ const SCROLLBAR_HTML: &str = concat!(
     r#"<span class="newepub-find-sep" aria-hidden="true"></span>"#,
     r#"<button id="newepub-find-close" type="button" title="Close find bar (Esc)" aria-label="Close find bar">&#215;</button>"#,
     r#"</div>"#,
+    r#"<div id="newepub-find-history-popup" role="menu" aria-label="Recent searches"></div>"#,
+    r#"<div id="newepub-selection-menu" role="menu" aria-label="Text selection">"#,
+    r#"<button id="newepub-selection-copy" type="button" role="menuitem">Copy</button>"#,
+    r#"</div>"#,
+    r#"<div id="newepub-note-popover" role="dialog" aria-label="Footnote">"#,
+    r#"<div id="newepub-note-header"><span>Note</span><span id="newepub-note-actions">"#,
+    r#"<button id="newepub-note-back" type="button">Back to reference</button>"#,
+    r#"<button id="newepub-note-close" type="button" title="Close note" aria-label="Close note">&#215;</button>"#,
+    r#"</span></div><div id="newepub-note-body"></div></div>"#,
 );
 
 /// Build one HTML page containing every spine document, and return its path.
@@ -582,6 +780,13 @@ pub fn write_single_page(book_dir: &Path, book: &Book) -> Result<PathBuf> {
 
     let menu_html = concat!(
         r#"<div id="newepub-menubar" role="menubar">"#,
+        r#"<button id="newepub-history-back" type="button" role="menuitem" title="Back (Alt+Left)" aria-label="Back" disabled>&#8592;</button>"#,
+        r#"<button id="newepub-history-forward" type="button" role="menuitem" title="Forward (Alt+Right)" aria-label="Forward" disabled>&#8594;</button>"#,
+        r#"<span class="newepub-menu-vsep" aria-hidden="true"></span>"#,
+        r#"<button id="newepub-menu-file" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false">File</button>"#,
+        r#"<div id="newepub-menu-file-popup" role="menu">"#,
+        r#"<button id="newepub-menu-open" type="button" role="menuitem"><span>Open…</span><span class="newepub-menu-shortcut">Ctrl+O</span></button>"#,
+        r#"</div>"#,
         r#"<button id="newepub-menu-edit" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false">Edit</button>"#,
         r#"<div id="newepub-menu-edit-popup" role="menu">"#,
         r#"<button id="newepub-menu-find" type="button" role="menuitem"><span>Find in Book…</span><span class="newepub-menu-shortcut">Ctrl+F</span></button>"#,
@@ -1241,7 +1446,15 @@ mod tests {
         assert!(page.contains("id=\"newepub-autoscroll-indicator\""));
         assert!(page.contains("id=\"newepub-find-bar\""));
         assert!(page.contains("id=\"newepub-find-input\""));
+        assert!(page.contains("id=\"newepub-find-history-popup\""));
+        assert!(page.contains("id=\"newepub-selection-menu\""));
+        assert!(page.contains("id=\"newepub-selection-copy\""));
+        assert!(page.contains("id=\"newepub-note-popover\""));
+        assert!(page.contains("id=\"newepub-note-back\""));
         assert!(page.contains("id=\"newepub-menubar\""));
+        assert!(page.contains("id=\"newepub-menu-file\""));
+        assert!(page.contains("id=\"newepub-menu-file-popup\""));
+        assert!(page.contains("id=\"newepub-menu-open\""));
         assert!(page.contains("id=\"newepub-menu-view\""));
         assert!(page.contains("id=\"newepub-menu-edit\""));
         assert!(page.contains("id=\"newepub-menu-edit-popup\""));
@@ -1250,6 +1463,8 @@ mod tests {
         assert!(page.contains("id=\"newepub-menu-zoom-out\""));
         assert!(page.contains("id=\"newepub-menu-zoom-reset\""));
         assert!(page.contains("id=\"newepub-menu-find\""));
+        assert!(page.contains("id=\"newepub-history-back\""));
+        assert!(page.contains("id=\"newepub-history-forward\""));
         assert!(page.contains("Ctrl+Shift+D"));
         assert!(!page.contains("border-radius"));
         let body = page.split("<body").nth(1).unwrap();

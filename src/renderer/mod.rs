@@ -7,6 +7,9 @@
 //! only draws transient overlay scrollbars for non-viewport scroll containers.
 
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Waker};
 use std::time::Instant;
@@ -15,19 +18,18 @@ use anyhow::{Context, Result, anyhow};
 use anyrender_vello::VelloWindowRenderer;
 use blitz_dom::traversal::TreeTraverser;
 use blitz_dom::{
-    BaseDocument, DocGuard, DocGuardMut, Document, DocumentConfig, EventDriver, NoopEventHandler,
-    ScrollBehavior, UserAgentStylesheet,
+    BaseDocument, DocGuard, DocGuardMut, Document, DocumentConfig, EventDriver, LocalName, NodeId,
+    NoopEventHandler, QualName, ScrollBehavior, UserAgentStylesheet, ns,
 };
 use blitz_html::HtmlDocument;
 use blitz_shell::{
     BlitzApplication, BlitzShellEvent, BlitzShellProxy, WindowConfig, create_default_event_loop,
 };
 use blitz_traits::events::{
-    BlitzKeyEvent, BlitzWheelEvent, MouseEventButton, UiEvent, UiEventData,
+    BlitzKeyEvent, BlitzPointerId, BlitzWheelEvent, MouseEventButton, UiEvent, UiEventData,
 };
 use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
-use blitz_traits::node_id::NodeId;
 use blitz_traits::time::Timestamp;
 use keyboard_types::{Code, Key, Modifiers, NamedKey};
 use percent_encoding::percent_decode_str;
@@ -36,6 +38,8 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ButtonSource, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::keyboard::{Key as WinitKey, NamedKey as WinitNamedKey};
+use winit::monitor::Fullscreen;
 use winit::window::{WindowAttributes, WindowId};
 
 use crate::positions::PositionStore;
@@ -43,10 +47,14 @@ use crate::reader::Session;
 use crate::settings::SettingsStore;
 
 mod menu;
+mod notes;
 mod search;
+mod selection;
 
 use menu::{MENU_BAR_HEIGHT, MenuControl, MenuState};
+use notes::{NoteControl, NotePopoverState};
 use search::{FindControl, SearchState};
+use selection::{SelectionControl, SelectionMenuState};
 
 const INITIAL_WIDTH: f64 = 1120.0;
 const INITIAL_HEIGHT: f64 = 780.0;
@@ -60,6 +68,8 @@ const MIN_ZOOM: f32 = 0.5;
 const MAX_ZOOM: f32 = 3.0;
 const ZOOM_STEP: f32 = 0.1;
 
+static PENDING_OPEN: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 /// Render a prepared session in a native Blitz window.
 pub fn run(session: Session) -> Result<()> {
     let html = fs::read_to_string(session.page_path())
@@ -70,6 +80,8 @@ pub fn run(session: Session) -> Result<()> {
     let mut application = BlitzApplication::new(proxy.clone(), receiver);
     let history_requests = Arc::new(Mutex::new(Vec::<isize>::new()));
     let search_wakeup = Arc::new(Mutex::new(None::<Instant>));
+    let distraction_mode = Arc::new(AtomicBool::new(false));
+    let pinch_requests = Arc::new(Mutex::new(Vec::<f64>::new()));
 
     let pending_navigation = Arc::new(Mutex::new(Vec::<Url>::new()));
     let navigation_provider = Arc::new(ReaderNavigationProvider {
@@ -98,6 +110,8 @@ pub fn run(session: Session) -> Result<()> {
         pending_navigation,
         Arc::clone(&history_requests),
         Arc::clone(&search_wakeup),
+        Arc::clone(&distraction_mode),
+        Arc::clone(&pinch_requests),
     );
 
     let renderer = VelloWindowRenderer::new();
@@ -112,6 +126,8 @@ pub fn run(session: Session) -> Result<()> {
         inner: application,
         history_requests,
         search_wakeup,
+        distraction_mode,
+        pinch_requests,
     };
     event_loop
         .run_app(Box::new(application))
@@ -124,6 +140,8 @@ struct ReaderApplication {
     inner: BlitzApplication<VelloWindowRenderer>,
     history_requests: Arc<Mutex<Vec<isize>>>,
     search_wakeup: Arc<Mutex<Option<Instant>>>,
+    distraction_mode: Arc<AtomicBool>,
+    pinch_requests: Arc<Mutex<Vec<f64>>>,
 }
 
 impl ApplicationHandler for ReaderApplication {
@@ -141,6 +159,35 @@ impl ApplicationHandler for ReaderApplication {
         window_id: WindowId,
         event: WindowEvent,
     ) {
+        if let WindowEvent::PinchGesture { delta, .. } = &event {
+            if delta.is_finite() && *delta != 0.0 {
+                self.pinch_requests
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(*delta);
+                if let Some(view) = self.inner.windows.get_mut(&window_id) {
+                    view.request_redraw();
+                }
+            }
+            return;
+        }
+        if let WindowEvent::KeyboardInput { event, .. } = &event
+            && matches!(&event.logical_key, WinitKey::Named(WinitNamedKey::F11))
+        {
+            if event.state == ElementState::Pressed && !event.repeat {
+                if let Some(view) = self.inner.windows.get_mut(&window_id) {
+                    let entering = view.window.fullscreen().is_none();
+                    view.window.set_fullscreen(if entering {
+                        Some(Fullscreen::Borderless(None))
+                    } else {
+                        None
+                    });
+                    self.distraction_mode.store(entering, Ordering::Relaxed);
+                    view.request_redraw();
+                }
+            }
+            return;
+        }
         if let WindowEvent::PointerButton {
             state,
             button: ButtonSource::Mouse(button),
@@ -169,6 +216,23 @@ impl ApplicationHandler for ReaderApplication {
 
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
         self.inner.about_to_wait(event_loop);
+        let pending_open = PENDING_OPEN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(path) = pending_open {
+            match std::env::current_exe()
+                .and_then(|executable| Command::new(executable).arg(&path).spawn())
+            {
+                Ok(_) => {
+                    event_loop.exit();
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("newepub: could not open {}: {error}", path.display());
+                }
+            }
+        }
         let deadline = *self
             .search_wakeup
             .lock()
@@ -201,14 +265,29 @@ struct ReaderDocument {
     pending_navigation: Arc<Mutex<Vec<Url>>>,
     history_requests: Arc<Mutex<Vec<isize>>>,
     search_wakeup: Arc<Mutex<Option<Instant>>>,
+    distraction_mode: Arc<AtomicBool>,
+    distraction_applied: bool,
+    chrome_visible: bool,
+    pinch_requests: Arc<Mutex<Vec<f64>>>,
+    pinch_accum: f64,
+    touch_tap: Option<TouchTapState>,
     history: Vec<ReadingPosition>,
     history_index: usize,
     search: SearchState,
     find_pointer: Option<FindControl>,
     menu: MenuState,
     menu_pointer: Option<MenuControl>,
+    history_back_id: Option<NodeId>,
+    history_forward_id: Option<NodeId>,
+    history_button_state: Option<(bool, String, bool, String)>,
     settings: SettingsStore,
     wheel_zoom_delta: f64,
+    selection_menu: SelectionMenuState,
+    selection_pointer: Option<SelectionControl>,
+    selection_right_click: bool,
+    notes: NotePopoverState,
+    note_pointer: Option<NoteControl>,
+    pending_note_click: Option<(NodeId, NodeId)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +331,14 @@ fn zoom_action_for_key(key: &BlitzKeyEvent) -> Option<ZoomAction> {
     }
 }
 
+fn dynamic_attr(name: &str) -> QualName {
+    QualName::new(None, ns!(), LocalName::from(name))
+}
+
+fn reading_percent(y: f64, max_scroll: f64) -> i64 {
+    ((y / max_scroll).clamp(0.0, 1.0) * 100.0).round() as i64
+}
+
 fn zoom_target(current: f32, action: ZoomAction) -> f32 {
     let next = match action {
         ZoomAction::In => ((current + ZOOM_STEP) * 10.0).round() / 10.0,
@@ -271,6 +358,40 @@ fn is_dark_mode_shortcut(key: &BlitzKeyEvent) -> bool {
     }
     matches!(&key.key, Key::Character(text) if text.eq_ignore_ascii_case("d"))
         || key.code == Code::KeyD
+}
+
+fn is_open_shortcut(key: &BlitzKeyEvent) -> bool {
+    let modifiers = key.modifiers;
+    let primary = modifiers.contains(Modifiers::CONTROL)
+        && !modifiers.intersects(Modifiers::ALT | Modifiers::META | Modifiers::ALT_GRAPH);
+    if !primary {
+        return false;
+    }
+    matches!(&key.key, Key::Character(text) if text.eq_ignore_ascii_case("o"))
+        || key.code == Code::KeyO
+}
+
+fn is_epub_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("epub"))
+}
+
+fn choose_epub_file() -> Option<PathBuf> {
+    loop {
+        let path = rfd::FileDialog::new()
+            .set_title("Open EPUB")
+            .add_filter("EPUB books", &["epub"])
+            .pick_file()?;
+        if is_epub_file(&path) {
+            return Some(path);
+        }
+        rfd::MessageDialog::new()
+            .set_title("Newepub")
+            .set_description("Please select an EPUB file (.epub).")
+            .set_level(rfd::MessageLevel::Warning)
+            .show();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -295,6 +416,15 @@ struct AutoscrollState {
     pointer_y: f64,
 }
 
+struct TouchTapState {
+    pointer_id: BlitzPointerId,
+    start_x: f64,
+    start_y: f64,
+    moved: bool,
+    started: Instant,
+    interactive: bool,
+}
+
 impl ReaderDocument {
     fn new(
         mut inner: HtmlDocument,
@@ -304,6 +434,8 @@ impl ReaderDocument {
         pending_navigation: Arc<Mutex<Vec<Url>>>,
         history_requests: Arc<Mutex<Vec<isize>>>,
         search_wakeup: Arc<Mutex<Option<Instant>>>,
+        distraction_mode: Arc<AtomicBool>,
+        pinch_requests: Arc<Mutex<Vec<f64>>>,
     ) -> Self {
         let thumb_id = inner.get_element_by_id("newepub-scrollbar-thumb");
         let indicator_id = inner.get_element_by_id("newepub-autoscroll-indicator");
@@ -311,7 +443,11 @@ impl ReaderDocument {
         let settings = SettingsStore::load();
         let restore_scroll_y = Some(positions.scroll_y(&position_key));
         let search = SearchState::new(&inner);
+        let selection_menu = SelectionMenuState::new(&inner);
+        let notes = NotePopoverState::new(&inner);
         let menu = MenuState::new(&mut inner, settings.dark_mode());
+        let history_back_id = inner.get_element_by_id(menu::HISTORY_BACK_ID);
+        let history_forward_id = inner.get_element_by_id(menu::HISTORY_FORWARD_ID);
         Self {
             inner,
             proxy,
@@ -328,15 +464,125 @@ impl ReaderDocument {
             pending_navigation,
             history_requests,
             search_wakeup,
+            distraction_mode,
+            distraction_applied: false,
+            chrome_visible: true,
+            pinch_requests,
+            pinch_accum: 0.0,
+            touch_tap: None,
             history: Vec::new(),
             history_index: 0,
             search,
             find_pointer: None,
             menu,
             menu_pointer: None,
+            history_back_id,
+            history_forward_id,
+            history_button_state: None,
             settings,
             wheel_zoom_delta: 0.0,
+            selection_menu,
+            selection_pointer: None,
+            selection_right_click: false,
+            notes,
+            note_pointer: None,
+            pending_note_click: None,
         }
+    }
+
+    fn footnote_link_at(&self, x: f32, y: f32) -> Option<(NodeId, NodeId)> {
+        notes::find_footnote_link(&self.inner, &self.chapter_urls, self.inner.base_url(), x, y)
+    }
+
+    fn finish_note_pointer(&mut self, x: f64, y: f64) -> bool {
+        let Some(pressed) = self.note_pointer.take() else {
+            return false;
+        };
+        if notes::control_at(&self.inner, x as f32, y as f32) == Some(pressed) {
+            match pressed {
+                NoteControl::Back => {
+                    if let Some(source) = self.notes.close_and_source(&mut self.inner) {
+                        self.scroll_node_to_center(source);
+                    }
+                }
+                NoteControl::Close => {
+                    self.notes.close(&mut self.inner);
+                }
+                NoteControl::Popover => {}
+            }
+            self.request_redraw();
+        }
+        true
+    }
+
+    fn scroll_node_to_center(&mut self, node_id: NodeId) {
+        let current = self.inner.viewport_scroll();
+        let Some(rect) = self.inner.get_client_bounding_rect(node_id) else {
+            return;
+        };
+        let viewport_height = f64::from(self.inner.viewport().logical_size().1);
+        let top_inset = MENU_BAR_HEIGHT + 24.0;
+        let target = (current.y + rect.y
+            - (viewport_height * 0.5 - rect.height * 0.5).max(top_inset))
+        .max(0.0);
+        self.scroll_viewport_to(current.x, target);
+        self.update_scrollbar();
+    }
+
+    fn update_history_buttons(&mut self) {
+        let back_enabled = !self.history.is_empty() && self.history_index > 0;
+        let forward_enabled =
+            !self.history.is_empty() && self.history_index + 1 < self.history.len();
+        let max_scroll = self.max_viewport_scroll().1.max(1.0);
+        let back_title = if back_enabled {
+            format!(
+                "Back to {}% of book (Alt+Left)",
+                reading_percent(self.history[self.history_index - 1].y, max_scroll)
+            )
+        } else {
+            "Back (Alt+Left)".to_string()
+        };
+        let forward_title = if forward_enabled {
+            format!(
+                "Forward to {}% of book (Alt+Right)",
+                reading_percent(self.history[self.history_index + 1].y, max_scroll)
+            )
+        } else {
+            "Forward (Alt+Right)".to_string()
+        };
+        let state = (
+            back_enabled,
+            back_title.clone(),
+            forward_enabled,
+            forward_title.clone(),
+        );
+        if self.history_button_state.as_ref() == Some(&state) {
+            return;
+        }
+        self.history_button_state = Some(state);
+
+        let mut mutations = self.inner.mutate();
+        for (id, enabled, title) in [
+            (self.history_back_id, back_enabled, back_title.as_str()),
+            (
+                self.history_forward_id,
+                forward_enabled,
+                forward_title.as_str(),
+            ),
+        ] {
+            let Some(id) = id else {
+                continue;
+            };
+            if enabled {
+                mutations.clear_attribute(id, blitz_dom::qual_name!("disabled"));
+                mutations.set_attribute(id, blitz_dom::qual_name!("aria-disabled"), "false");
+            } else {
+                mutations.set_attribute(id, blitz_dom::qual_name!("disabled"), "");
+                mutations.set_attribute(id, blitz_dom::qual_name!("aria-disabled"), "true");
+            }
+            mutations.set_attribute(id, blitz_dom::qual_name!("title"), title);
+        }
+        mutations.flush();
     }
 
     fn viewport_position(&self) -> ReadingPosition {
@@ -420,6 +666,7 @@ impl ReaderDocument {
         self.history.truncate(self.history_index + 1);
         self.history.push(to);
         self.history_index = self.history.len() - 1;
+        self.update_history_buttons();
     }
 
     fn travel_history(&mut self, delta: isize) -> bool {
@@ -444,6 +691,7 @@ impl ReaderDocument {
         let target = self.history[target_index];
         self.scroll_viewport_to(target.x, target.y);
         self.update_scrollbar();
+        self.update_history_buttons();
         true
     }
 
@@ -582,6 +830,124 @@ impl ReaderDocument {
         self.request_redraw();
     }
 
+    fn apply_pinch_requests(&mut self) {
+        let requests = {
+            let mut queue = self
+                .pinch_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *queue)
+        };
+        for delta in requests {
+            self.pinch_accum += delta;
+        }
+        const PINCH_STEP: f64 = 0.06;
+        while self.pinch_accum.abs() >= PINCH_STEP {
+            let action = if self.pinch_accum > 0.0 {
+                ZoomAction::In
+            } else {
+                ZoomAction::Out
+            };
+            self.pinch_accum -= self.pinch_accum.signum() * PINCH_STEP;
+            self.apply_zoom(action);
+        }
+    }
+
+    fn apply_distraction_mode(&mut self) {
+        let active = self.distraction_mode.load(Ordering::Relaxed);
+        if active == self.distraction_applied {
+            return;
+        }
+        self.distraction_applied = active;
+        if active {
+            self.menu.close(&mut self.inner);
+            self.selection_menu.close(&mut self.inner);
+        }
+        let root_id = self.inner.root_element().id;
+        {
+            let mut mutations = self.inner.mutate();
+            if active {
+                mutations.set_attribute(root_id, dynamic_attr("data-newepub-distraction"), "true");
+                mutations.set_attribute(
+                    root_id,
+                    dynamic_attr("data-newepub-chrome-hidden"),
+                    "true",
+                );
+            } else {
+                mutations.clear_attribute(root_id, dynamic_attr("data-newepub-distraction"));
+                mutations.clear_attribute(root_id, dynamic_attr("data-newepub-chrome-hidden"));
+            }
+            mutations.flush();
+        }
+        self.chrome_visible = !active;
+        self.request_redraw();
+    }
+
+    fn set_chrome_visible(&mut self, visible: bool) {
+        if !self.distraction_applied || self.chrome_visible == visible {
+            return;
+        }
+        self.chrome_visible = visible;
+        let root_id = self.inner.root_element().id;
+        {
+            let mut mutations = self.inner.mutate();
+            if visible {
+                mutations.clear_attribute(root_id, dynamic_attr("data-newepub-chrome-hidden"));
+            } else {
+                mutations.set_attribute(
+                    root_id,
+                    dynamic_attr("data-newepub-chrome-hidden"),
+                    "true",
+                );
+            }
+            mutations.flush();
+        }
+        self.request_redraw();
+    }
+
+    fn scroll_page(&mut self, direction: f64) {
+        let page = f64::from(self.inner.viewport().logical_size().1) * 0.88;
+        let current = self.inner.viewport_scroll();
+        self.scroll_viewport_to(current.x, current.y + direction * page.max(48.0));
+        self.update_scrollbar();
+    }
+
+    fn is_interactive_at(&self, x: f32, y: f32) -> bool {
+        let mut current = self.inner.element_from_point(x, y);
+        while let Some(node_id) = current {
+            let Some(node) = self.inner.get_node(node_id) else {
+                break;
+            };
+            if let Some(el) = node.element_data() {
+                let tag: &str = el.name.local.as_ref();
+                if matches!(
+                    tag,
+                    "a" | "button" | "input" | "select" | "textarea" | "label" | "summary"
+                ) {
+                    return true;
+                }
+            }
+            current = node.parent;
+        }
+        false
+    }
+
+    fn perform_tap_zone(&mut self, x: f64, y: f64) {
+        let width = f64::from(self.inner.viewport().logical_size().0);
+        if width <= 0.0 {
+            return;
+        }
+        if x < width * 0.3 {
+            self.scroll_page(-1.0);
+        } else if x > width * 0.7 {
+            self.scroll_page(1.0);
+        } else if self.distraction_applied {
+            let visible = self.chrome_visible;
+            self.set_chrome_visible(!visible);
+        }
+        let _ = y;
+    }
+
     fn apply_pending_zoom_scroll(&mut self) {
         let Some(anchor) = self.pending_zoom_anchor.take() else {
             return;
@@ -611,7 +977,7 @@ impl ReaderDocument {
     }
 
     fn sync_search_input(&mut self) {
-        if self.search.sync_input(&self.inner) {
+        if self.search.sync_input(&mut self.inner) {
             if self.search.has_pending() {
                 self.schedule_search_debounce();
             } else {
@@ -629,8 +995,20 @@ impl ReaderDocument {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if due.is_some_and(|due| Instant::now() >= due) {
-            self.search.flush_pending_query(&mut self.inner);
+            if self.search.start_pending_progressive(&mut self.inner) {
+                self.record_current_search();
+            }
             self.clear_search_debounce();
+        }
+    }
+
+    fn record_current_search(&mut self) {
+        let query = self.search.current_query().trim();
+        if query.is_empty() {
+            return;
+        }
+        if let Err(error) = self.settings.add_recent_search(query) {
+            eprintln!("newepub: could not save search history: {error:#}");
         }
     }
 
@@ -640,10 +1018,25 @@ impl ReaderDocument {
             self.request_redraw();
             return true;
         }
+        if self.selection_menu.is_open() && matches!(&key.key, Key::Named(NamedKey::Escape)) {
+            self.selection_menu.close(&mut self.inner);
+            self.request_redraw();
+            return true;
+        }
+        if self.notes.is_open() && matches!(&key.key, Key::Named(NamedKey::Escape)) {
+            self.notes.close(&mut self.inner);
+            self.request_redraw();
+            return true;
+        }
 
         if is_dark_mode_shortcut(key) {
             self.menu.close(&mut self.inner);
             self.toggle_dark_mode();
+            return true;
+        }
+        if is_open_shortcut(key) {
+            self.menu.close(&mut self.inner);
+            self.choose_and_queue_book();
             return true;
         }
 
@@ -671,8 +1064,12 @@ impl ReaderDocument {
         if self.search.is_open() {
             match &key.key {
                 Key::Named(NamedKey::Escape) => {
-                    self.search.close(&mut self.inner);
-                    self.clear_search_debounce();
+                    if self.search.is_history_open() {
+                        self.search.hide_history(&mut self.inner);
+                    } else {
+                        self.search.close(&mut self.inner);
+                        self.clear_search_debounce();
+                    }
                     self.request_redraw();
                     return true;
                 }
@@ -682,9 +1079,10 @@ impl ReaderDocument {
                     } else {
                         1
                     };
-                    self.search.sync_input(&self.inner);
+                    self.search.sync_input(&mut self.inner);
                     self.search.step(&mut self.inner, direction);
                     self.clear_search_debounce();
+                    self.record_current_search();
                     self.request_redraw();
                     return true;
                 }
@@ -696,6 +1094,15 @@ impl ReaderDocument {
         }
 
         self.handle_scroll_key(key)
+    }
+
+    fn choose_and_queue_book(&mut self) {
+        if let Some(path) = choose_epub_file() {
+            *PENDING_OPEN
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path);
+            self.request_redraw();
+        }
     }
 
     fn toggle_dark_mode(&mut self) {
@@ -729,8 +1136,28 @@ impl ReaderDocument {
     }
 
     fn handle_menu_pointer_down(&mut self, control: MenuControl) -> bool {
+        self.selection_menu.close(&mut self.inner);
         self.stop_autoscroll();
         self.menu_pointer = Some(control);
+        true
+    }
+
+    fn finish_selection_pointer(&mut self, x: f64, y: f64) -> bool {
+        let Some(pressed) = self.selection_pointer.take() else {
+            return false;
+        };
+        if selection::control_at(&self.inner, x as f32, y as f32) == Some(pressed) {
+            if pressed == SelectionControl::Copy {
+                if let Some(text) = self.inner.get_selected_text()
+                    && !text.is_empty()
+                {
+                    self.proxy
+                        .send_event(BlitzShellEvent::SetClipboardText { text });
+                }
+            }
+            self.selection_menu.close(&mut self.inner);
+            self.request_redraw();
+        }
         true
     }
 
@@ -741,8 +1168,21 @@ impl ReaderDocument {
         if menu::control_at(&self.inner, x as f32, y as f32) == Some(pressed) {
             match pressed {
                 MenuControl::Bar | MenuControl::Popup => {}
+                MenuControl::HistoryBack => {
+                    self.menu.close(&mut self.inner);
+                    self.travel_history(-1);
+                }
+                MenuControl::HistoryForward => {
+                    self.menu.close(&mut self.inner);
+                    self.travel_history(1);
+                }
+                MenuControl::File => self.menu.toggle_file(&mut self.inner),
                 MenuControl::View => self.menu.toggle_view(&mut self.inner),
                 MenuControl::Edit => self.menu.toggle_edit(&mut self.inner),
+                MenuControl::Open => {
+                    self.menu.close(&mut self.inner);
+                    self.choose_and_queue_book();
+                }
                 MenuControl::DarkMode => {
                     self.menu.close(&mut self.inner);
                     self.toggle_dark_mode();
@@ -772,8 +1212,10 @@ impl ReaderDocument {
     }
 
     fn handle_find_pointer_down(&mut self, control: FindControl) -> bool {
+        self.selection_menu.close(&mut self.inner);
         match control {
             FindControl::Input => {
+                self.search.hide_history(&mut self.inner);
                 self.stop_autoscroll();
                 false
             }
@@ -797,23 +1239,48 @@ impl ReaderDocument {
         {
             match pressed {
                 FindControl::Prev => {
-                    self.search.sync_input(&self.inner);
+                    self.search.hide_history(&mut self.inner);
+                    self.search.sync_input(&mut self.inner);
                     self.search.step(&mut self.inner, -1);
+                    self.record_current_search();
                 }
                 FindControl::Next => {
-                    self.search.sync_input(&self.inner);
+                    self.search.hide_history(&mut self.inner);
+                    self.search.sync_input(&mut self.inner);
                     self.search.step(&mut self.inner, 1);
+                    self.record_current_search();
                 }
                 FindControl::Case => {
-                    self.search.sync_input(&self.inner);
+                    self.search.hide_history(&mut self.inner);
+                    self.search.sync_input(&mut self.inner);
                     self.search.toggle_case(&mut self.inner);
                 }
                 FindControl::Word => {
-                    self.search.sync_input(&self.inner);
+                    self.search.hide_history(&mut self.inner);
+                    self.search.sync_input(&mut self.inner);
                     self.search.toggle_word(&mut self.inner);
                 }
-                FindControl::Close => self.search.close(&mut self.inner),
-                _ => {}
+                FindControl::Cancel => {
+                    self.search.cancel_active_search(&mut self.inner);
+                }
+                FindControl::History => {
+                    let recent = self.settings.recent_searches().to_vec();
+                    self.search.toggle_history(&mut self.inner, &recent);
+                }
+                FindControl::HistoryItem => {
+                    if let Some(index) =
+                        search::history_item_index_at(&self.inner, x as f32, y as f32)
+                        && let Some(query) = self.settings.recent_searches().get(index).cloned()
+                    {
+                        self.search.apply_history_query(&mut self.inner, &query);
+                        self.record_current_search();
+                    }
+                }
+                FindControl::HistoryPopup => {}
+                FindControl::Close => {
+                    self.search.close(&mut self.inner);
+                }
+                FindControl::Input | FindControl::Bar => {}
             }
             self.clear_search_debounce();
             self.request_redraw();
@@ -837,15 +1304,12 @@ impl ReaderDocument {
             NamedKey::BrowserBack | NamedKey::GoBack => self.travel_history(-1),
             NamedKey::BrowserForward => self.travel_history(1),
             NamedKey::PageDown | NamedKey::PageUp => {
-                let page = f64::from(self.inner.viewport().logical_size().1) * 0.88;
                 let direction = if *named == NamedKey::PageDown {
                     1.0
                 } else {
                     -1.0
                 };
-                let current = self.inner.viewport_scroll();
-                self.scroll_viewport_to(current.x, current.y + direction * page.max(48.0));
-                self.update_scrollbar();
+                self.scroll_page(direction);
                 true
             }
             NamedKey::Home | NamedKey::End => {
@@ -949,6 +1413,7 @@ impl Document for ReaderDocument {
     }
 
     fn handle_ui_event(&mut self, event: UiEvent) {
+        let mut pending_touch_tap = None;
         let handled = match &event.data {
             UiEventData::Wheel(wheel) if wheel.mods.contains(Modifiers::CONTROL) => {
                 self.handle_wheel_zoom(wheel)
@@ -966,6 +1431,34 @@ impl Document for ReaderDocument {
                 } else {
                     None
                 };
+                let selection_control = if pointer.button == MouseEventButton::Main {
+                    selection::control_at(&self.inner, pointer.client_x(), pointer.client_y())
+                } else {
+                    None
+                };
+                let note_control = if pointer.button == MouseEventButton::Main {
+                    notes::control_at(&self.inner, pointer.client_x(), pointer.client_y())
+                } else {
+                    None
+                };
+                let on_ui = menu_control.is_some()
+                    || find_control.is_some()
+                    || selection_control.is_some()
+                    || note_control.is_some()
+                    || self.menu.is_open()
+                    || self.search.is_history_open()
+                    || self.selection_menu.is_open()
+                    || self.notes.is_open();
+                if pointer.is_finger() && !on_ui {
+                    self.touch_tap = Some(TouchTapState {
+                        pointer_id: pointer.id,
+                        start_x: x,
+                        start_y: y,
+                        moved: false,
+                        started: Instant::now(),
+                        interactive: self.is_interactive_at(pointer.client_x(), pointer.client_y()),
+                    });
+                }
                 if let Some(control) = menu_control {
                     self.handle_menu_pointer_down(control)
                 } else if pointer.button == MouseEventButton::Main
@@ -977,6 +1470,39 @@ impl Document for ReaderDocument {
                     true
                 } else if let Some(control) = find_control {
                     self.handle_find_pointer_down(control)
+                } else if pointer.button == MouseEventButton::Main && self.search.is_history_open()
+                {
+                    self.search.hide_history(&mut self.inner);
+                    self.request_redraw();
+                    true
+                } else if let Some(control) = selection_control {
+                    self.stop_autoscroll();
+                    self.selection_pointer = Some(control);
+                    true
+                } else if pointer.button == MouseEventButton::Main && self.selection_menu.is_open()
+                {
+                    self.selection_menu.close(&mut self.inner);
+                    self.request_redraw();
+                    false
+                } else if let Some(control) = note_control {
+                    self.stop_autoscroll();
+                    self.note_pointer = Some(control);
+                    true
+                } else if pointer.button == MouseEventButton::Main && self.notes.is_open() {
+                    self.notes.close(&mut self.inner);
+                    self.request_redraw();
+                    true
+                } else if pointer.button == MouseEventButton::Secondary {
+                    if self.inner.has_text_selection() && self.inner.get_selected_text().is_some() {
+                        self.selection_menu.show(&mut self.inner, x, y);
+                        self.selection_right_click = true;
+                        self.request_redraw();
+                        true
+                    } else {
+                        self.selection_menu.close(&mut self.inner);
+                        self.request_redraw();
+                        false
+                    }
                 } else if pointer.button == MouseEventButton::Auxiliary {
                     if self.autoscroll.is_some() {
                         self.stop_autoscroll();
@@ -990,7 +1516,13 @@ impl Document for ReaderDocument {
                 } else if pointer.button == MouseEventButton::Main
                     && self.scrollbar.drag_grab.is_none()
                 {
-                    self.begin_scrollbar_drag(x, y)
+                    if let Some((source, target)) = self.footnote_link_at(x as f32, y as f32) {
+                        self.stop_autoscroll();
+                        self.pending_note_click = Some((source, target));
+                        true
+                    } else {
+                        self.begin_scrollbar_drag(x, y)
+                    }
                 } else {
                     false
                 }
@@ -998,6 +1530,20 @@ impl Document for ReaderDocument {
             UiEventData::PointerMove(pointer) => {
                 let x = f64::from(pointer.client_x());
                 let y = f64::from(pointer.client_y());
+                if pointer.is_finger()
+                    && let Some(tap) = &mut self.touch_tap
+                    && tap.pointer_id == pointer.id
+                    && ((x - tap.start_x).abs() > 8.0 || (y - tap.start_y).abs() > 8.0)
+                {
+                    tap.moved = true;
+                }
+                if self.distraction_applied {
+                    if y <= 28.0 {
+                        self.set_chrome_visible(true);
+                    } else if y > 46.0 && !self.menu.is_open() {
+                        self.set_chrome_visible(false);
+                    }
+                }
                 if self.scrollbar.drag_grab.is_some() && self.autoscroll.is_none() {
                     self.drag_scrollbar(y)
                 } else if self.autoscroll.is_some() {
@@ -1010,10 +1556,36 @@ impl Document for ReaderDocument {
             UiEventData::PointerUp(pointer) => {
                 let x = f64::from(pointer.client_x());
                 let y = f64::from(pointer.client_y());
+                if pointer.is_finger()
+                    && self
+                        .touch_tap
+                        .as_ref()
+                        .is_some_and(|tap| tap.pointer_id == pointer.id)
+                {
+                    let tap = self.touch_tap.take().expect("checked above");
+                    if !tap.moved
+                        && !tap.interactive
+                        && tap.started.elapsed() <= std::time::Duration::from_millis(350)
+                    {
+                        pending_touch_tap = Some((tap.start_x, tap.start_y));
+                    }
+                }
                 if self.menu_pointer.is_some() {
                     self.finish_menu_pointer(x, y)
                 } else if self.find_pointer.is_some() {
                     self.finish_find_pointer(x, y)
+                } else if self.selection_pointer.is_some() {
+                    self.finish_selection_pointer(x, y)
+                } else if self.selection_right_click {
+                    self.selection_right_click = false;
+                    true
+                } else if self.note_pointer.is_some() {
+                    self.finish_note_pointer(x, y)
+                } else if let Some((source, target)) = self.pending_note_click.take() {
+                    self.selection_menu.close(&mut self.inner);
+                    self.notes.open(&mut self.inner, source, target);
+                    self.request_redraw();
+                    true
                 } else if self.autoscroll.is_some() {
                     // Releasing middle mouse keeps Firefox-style autoscroll active;
                     // any later click or Escape stops it.
@@ -1025,10 +1597,26 @@ impl Document for ReaderDocument {
                     false
                 }
             }
-            UiEventData::PointerCancel(_) => {
-                if self.menu_pointer.take().is_some() {
+            UiEventData::PointerCancel(pointer) => {
+                if self
+                    .touch_tap
+                    .as_ref()
+                    .is_some_and(|tap| tap.pointer_id == pointer.id)
+                {
+                    self.touch_tap = None;
+                    true
+                } else if self.menu_pointer.take().is_some() {
                     true
                 } else if self.find_pointer.take().is_some() {
+                    true
+                } else if self.selection_pointer.take().is_some() {
+                    true
+                } else if self.selection_right_click {
+                    self.selection_right_click = false;
+                    true
+                } else if self.note_pointer.take().is_some()
+                    || self.pending_note_click.take().is_some()
+                {
                     true
                 } else if self.scrollbar.drag_grab.take().is_some() {
                     true
@@ -1048,6 +1636,9 @@ impl Document for ReaderDocument {
             EventDriver::new(&mut *doc, NoopEventHandler).handle_ui_event(event);
         }
 
+        if !handled && let Some((x, y)) = pending_touch_tap {
+            self.perform_tap_zone(x, y);
+        }
         self.flush_navigation();
         self.sync_search_input();
         self.update_scrollbar();
@@ -1078,8 +1669,13 @@ impl Document for ReaderDocument {
     }
 
     fn resolve_and_settle(&mut self, now: Timestamp, waker: Option<&Waker>) {
+        self.apply_distraction_mode();
+        self.apply_pinch_requests();
         self.sync_search_input();
         self.apply_due_search();
+        if self.search.step_progressive_search(&mut self.inner) {
+            self.request_redraw();
+        }
         let history_requests = {
             let mut queue = self
                 .history_requests
@@ -1134,6 +1730,7 @@ impl Document for ReaderDocument {
         }
         self.search.scroll_to_active(&mut self.inner);
         self.update_scrollbar();
+        self.update_history_buttons();
     }
 }
 
@@ -1229,6 +1826,22 @@ mod tests {
         assert!(is_dark_mode_shortcut(&uppercase));
         assert!(!is_dark_mode_shortcut(&ctrl_d));
         assert!(!is_dark_mode_shortcut(&alt));
+    }
+
+    #[test]
+    fn recognizes_open_shortcut_and_epub_extension() {
+        let open = key_event(Key::Character("o".into()), Code::KeyO, Modifiers::CONTROL);
+        let alt = key_event(
+            Key::Character("o".into()),
+            Code::KeyO,
+            Modifiers::CONTROL | Modifiers::ALT,
+        );
+        assert!(is_open_shortcut(&open));
+        assert!(!is_open_shortcut(&alt));
+        assert!(is_epub_file(Path::new("/books/Lantern.EPUB")));
+        assert!(is_epub_file(Path::new("book.epub")));
+        assert!(!is_epub_file(Path::new("book.pdf")));
+        assert!(!is_epub_file(Path::new("book")));
     }
 
     #[test]

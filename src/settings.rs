@@ -8,17 +8,22 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+const MAX_RECENT_SEARCHES: usize = 10;
+
 #[derive(Default, Serialize, Deserialize)]
 struct SettingsFile {
     #[serde(default)]
     version: u32,
     #[serde(default)]
     dark_mode: bool,
+    #[serde(default)]
+    recent_searches: Vec<String>,
 }
 
 pub struct SettingsStore {
     path: PathBuf,
     dark_mode: bool,
+    recent_searches: Vec<String>,
 }
 
 impl SettingsStore {
@@ -27,12 +32,20 @@ impl SettingsStore {
     }
 
     fn load_from(path: PathBuf) -> Self {
-        let dark_mode = fs::read(&path)
+        let file = fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<SettingsFile>(&bytes).ok())
-            .map(|file| file.dark_mode)
-            .unwrap_or(false);
-        Self { path, dark_mode }
+            .unwrap_or_default();
+        Self {
+            path,
+            dark_mode: file.dark_mode,
+            recent_searches: file
+                .recent_searches
+                .into_iter()
+                .filter(|query| !query.trim().is_empty())
+                .take(MAX_RECENT_SEARCHES)
+                .collect(),
+        }
     }
 
     pub fn dark_mode(&self) -> bool {
@@ -47,6 +60,28 @@ impl SettingsStore {
         self.save()
     }
 
+    pub fn recent_searches(&self) -> &[String] {
+        &self.recent_searches
+    }
+
+    pub fn add_recent_search(&mut self, query: &str) -> Result<()> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(());
+        }
+        if self
+            .recent_searches
+            .first()
+            .is_some_and(|first| first == query)
+        {
+            return Ok(());
+        }
+        self.recent_searches.retain(|existing| existing != query);
+        self.recent_searches.insert(0, query.to_string());
+        self.recent_searches.truncate(MAX_RECENT_SEARCHES);
+        self.save()
+    }
+
     fn save(&self) -> Result<()> {
         let parent = self
             .path
@@ -57,6 +92,7 @@ impl SettingsStore {
         let file = SettingsFile {
             version: 1,
             dark_mode: self.dark_mode,
+            recent_searches: self.recent_searches.clone(),
         };
         let mut temp = tempfile::NamedTempFile::new_in(parent)
             .with_context(|| format!("creating temporary file in {}", parent.display()))?;
@@ -101,5 +137,21 @@ mod tests {
 
         store.set_dark_mode(false).unwrap();
         assert!(!SettingsStore::load_from(path).dark_mode());
+    }
+
+    #[test]
+    fn persists_recent_search_history_in_most_recent_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config").join("settings.json");
+        let mut store = SettingsStore::load_from(path.clone());
+        store.add_recent_search("lantern").unwrap();
+        store.add_recent_search("keeper").unwrap();
+        store.add_recent_search("lantern").unwrap();
+
+        let reloaded = SettingsStore::load_from(path);
+        assert_eq!(
+            reloaded.recent_searches(),
+            &["lantern".to_string(), "keeper".to_string()]
+        );
     }
 }

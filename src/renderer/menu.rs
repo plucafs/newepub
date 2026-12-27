@@ -8,8 +8,13 @@ use blitz_dom::{BaseDocument, NodeId, local_name, qual_name};
 
 pub const MENU_BAR_HEIGHT: f64 = 30.0;
 pub const MENU_BAR_ID: &str = "newepub-menubar";
+pub const HISTORY_BACK_ID: &str = "newepub-history-back";
+pub const HISTORY_FORWARD_ID: &str = "newepub-history-forward";
 pub const MENU_VIEW_ID: &str = "newepub-menu-view";
 pub const MENU_VIEW_POPUP_ID: &str = "newepub-menu-view-popup";
+pub const MENU_FILE_ID: &str = "newepub-menu-file";
+pub const MENU_FILE_POPUP_ID: &str = "newepub-menu-file-popup";
+pub const MENU_OPEN_ID: &str = "newepub-menu-open";
 pub const MENU_EDIT_ID: &str = "newepub-menu-edit";
 pub const MENU_EDIT_POPUP_ID: &str = "newepub-menu-edit-popup";
 pub const MENU_DARK_ID: &str = "newepub-menu-dark";
@@ -22,9 +27,13 @@ pub const MENU_FIND_ID: &str = "newepub-menu-find";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuControl {
     Bar,
-    View,
+    HistoryBack,
+    HistoryForward,
+    File,
     Edit,
+    View,
     Popup,
+    Open,
     DarkMode,
     ZoomIn,
     ZoomOut,
@@ -34,6 +43,7 @@ pub enum MenuControl {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenMenu {
+    File,
     View,
     Edit,
 }
@@ -41,6 +51,8 @@ enum OpenMenu {
 pub struct MenuState {
     view_id: Option<NodeId>,
     view_popup_id: Option<NodeId>,
+    file_id: Option<NodeId>,
+    file_popup_id: Option<NodeId>,
     edit_id: Option<NodeId>,
     edit_popup_id: Option<NodeId>,
     dark_label_id: Option<NodeId>,
@@ -53,6 +65,8 @@ impl MenuState {
         let mut state = Self {
             view_id: doc.get_element_by_id(MENU_VIEW_ID),
             view_popup_id: doc.get_element_by_id(MENU_VIEW_POPUP_ID),
+            file_id: doc.get_element_by_id(MENU_FILE_ID),
+            file_popup_id: doc.get_element_by_id(MENU_FILE_POPUP_ID),
             edit_id: doc.get_element_by_id(MENU_EDIT_ID),
             edit_popup_id: doc.get_element_by_id(MENU_EDIT_POPUP_ID),
             dark_label_id: doc.get_element_by_id(MENU_DARK_LABEL_ID),
@@ -71,6 +85,10 @@ impl MenuState {
 
     pub fn is_dark(&self) -> bool {
         self.dark
+    }
+
+    pub fn toggle_file(&mut self, doc: &mut BaseDocument) {
+        self.toggle_menu(doc, OpenMenu::File);
     }
 
     pub fn toggle_view(&mut self, doc: &mut BaseDocument) {
@@ -95,8 +113,16 @@ impl MenuState {
             return;
         }
         self.open = open;
+        let file_visible = open == Some(OpenMenu::File);
         let view_visible = open == Some(OpenMenu::View);
         let edit_visible = open == Some(OpenMenu::Edit);
+        if let Some(popup_id) = self.file_popup_id {
+            doc.set_style_property(
+                popup_id,
+                "display",
+                if file_visible { "block" } else { "none" },
+            );
+        }
         if let Some(popup_id) = self.view_popup_id {
             doc.set_style_property(
                 popup_id,
@@ -110,6 +136,15 @@ impl MenuState {
                 "display",
                 if edit_visible { "block" } else { "none" },
             );
+        }
+        if let Some(file_id) = self.file_id {
+            let mut mutations = doc.mutate();
+            mutations.set_attribute(
+                file_id,
+                qual_name!("aria-expanded"),
+                if file_visible { "true" } else { "false" },
+            );
+            mutations.flush();
         }
         if let Some(view_id) = self.view_id {
             let mut mutations = doc.mutate();
@@ -187,9 +222,15 @@ pub fn control_at(doc: &BaseDocument, x: f32, y: f32) -> Option<MenuControl> {
         let node = doc.get_node(node_id)?;
         if let Some(id) = node.attr(local_name!("id")) {
             let control = match id {
-                MENU_VIEW_ID => Some(MenuControl::View),
+                HISTORY_BACK_ID => Some(MenuControl::HistoryBack),
+                HISTORY_FORWARD_ID => Some(MenuControl::HistoryForward),
+                MENU_FILE_ID => Some(MenuControl::File),
                 MENU_EDIT_ID => Some(MenuControl::Edit),
-                MENU_VIEW_POPUP_ID | MENU_EDIT_POPUP_ID => Some(MenuControl::Popup),
+                MENU_VIEW_ID => Some(MenuControl::View),
+                MENU_FILE_POPUP_ID | MENU_VIEW_POPUP_ID | MENU_EDIT_POPUP_ID => {
+                    Some(MenuControl::Popup)
+                }
+                MENU_OPEN_ID => Some(MenuControl::Open),
                 MENU_DARK_ID => Some(MenuControl::DarkMode),
                 MENU_ZOOM_IN_ID => Some(MenuControl::ZoomIn),
                 MENU_ZOOM_OUT_ID => Some(MenuControl::ZoomOut),
