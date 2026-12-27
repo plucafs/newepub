@@ -385,9 +385,13 @@ html[data-newepub-chrome-hidden="true"] #newepub-menubar {
 }
 #newepub-find-cancel {
   display: none;
+  position: absolute;
+  right: 7px;
+  top: 34px;
   width: auto !important;
+  height: 20px !important;
   padding: 0 7px !important;
-  font-size: 12px !important;
+  font-size: 11px !important;
   font-weight: 500 !important;
 }
 #newepub-find-history-popup {
