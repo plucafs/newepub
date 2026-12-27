@@ -423,7 +423,10 @@ fn chapter_section_open(index: usize, body_open: &str) -> String {
             class.push_str(extra);
         }
     }
-    let mut attributes = format!(r#" class="{}" data-newepub-chapter="{}""#, class, index);
+    let mut attributes = format!(
+        r#" id="newepub-chapter-{index}" class="{}" data-newepub-chapter="{}""#,
+        class, index
+    );
     // Carry over body-level presentation hooks. Class-based rules still apply
     // to the section; `body.class` selectors cannot be rewritten without a full
     // CSS scoper and are intentionally left to the book's global body rules.

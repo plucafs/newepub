@@ -7,12 +7,13 @@
 //! only draws transient overlay scrollbars for non-viewport scroll containers.
 
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Waker};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
 use anyrender_vello::VelloWindowRenderer;
+use blitz_dom::traversal::TreeTraverser;
 use blitz_dom::{
     BaseDocument, DocGuard, DocGuardMut, Document, DocumentConfig, EventDriver, NoopEventHandler,
     ScrollBehavior, UserAgentStylesheet,
@@ -22,10 +23,13 @@ use blitz_shell::{
     BlitzApplication, BlitzShellEvent, BlitzShellProxy, WindowConfig, create_default_event_loop,
 };
 use blitz_traits::events::{BlitzKeyEvent, MouseEventButton, UiEvent, UiEventData};
+use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use blitz_traits::node_id::NodeId;
 use blitz_traits::time::Timestamp;
-use keyboard_types::{Key, NamedKey};
+use keyboard_types::{Key, Modifiers, NamedKey};
+use percent_encoding::percent_decode_str;
+use url::Url;
 use winit::dpi::LogicalSize;
 use winit::window::WindowAttributes;
 
@@ -50,16 +54,32 @@ pub fn run(session: Session) -> Result<()> {
     let (proxy, receiver) = BlitzShellProxy::new(event_loop.create_proxy());
     let mut application = BlitzApplication::new(proxy.clone(), receiver);
 
+    let pending_navigation = Arc::new(Mutex::new(Vec::<Url>::new()));
+    let navigation_provider = Arc::new(ReaderNavigationProvider {
+        pending: Arc::clone(&pending_navigation),
+    });
     let document = HtmlDocument::from_html(
         &html,
         DocumentConfig {
             base_url: Some(session.entry_url().to_string()),
             ua_stylesheets: vec![UserAgentStylesheet::default_sheet()],
             net_provider: Some(Arc::new(LocalNetProvider)),
+            navigation_provider: Some(navigation_provider),
             ..Default::default()
         },
     );
-    let document = ReaderDocument::new(document, proxy, session.position_key().to_string());
+    let chapter_urls = session
+        .chapter_urls()
+        .iter()
+        .filter_map(|url| Url::parse(url).ok())
+        .collect();
+    let document = ReaderDocument::new(
+        document,
+        proxy,
+        session.position_key().to_string(),
+        chapter_urls,
+        pending_navigation,
+    );
 
     let renderer = VelloWindowRenderer::new();
     let attributes = WindowAttributes::default()
@@ -85,6 +105,16 @@ struct ReaderDocument {
     positions: PositionStore,
     position_key: String,
     restore_scroll_y: Option<f64>,
+    chapter_urls: Vec<Url>,
+    pending_navigation: Arc<Mutex<Vec<Url>>>,
+    history: Vec<ReadingPosition>,
+    history_index: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ReadingPosition {
+    x: f64,
+    y: f64,
 }
 
 #[derive(Default)]
@@ -104,7 +134,13 @@ struct AutoscrollState {
 }
 
 impl ReaderDocument {
-    fn new(inner: HtmlDocument, proxy: BlitzShellProxy, position_key: String) -> Self {
+    fn new(
+        inner: HtmlDocument,
+        proxy: BlitzShellProxy,
+        position_key: String,
+        chapter_urls: Vec<Url>,
+        pending_navigation: Arc<Mutex<Vec<Url>>>,
+    ) -> Self {
         let thumb_id = inner.get_element_by_id("newepub-scrollbar-thumb");
         let indicator_id = inner.get_element_by_id("newepub-autoscroll-indicator");
         let positions = PositionStore::load();
@@ -120,7 +156,118 @@ impl ReaderDocument {
             positions,
             position_key,
             restore_scroll_y,
+            chapter_urls,
+            pending_navigation,
+            history: Vec::new(),
+            history_index: 0,
         }
+    }
+
+    fn viewport_position(&self) -> ReadingPosition {
+        let scroll = self.inner.viewport_scroll();
+        ReadingPosition {
+            x: scroll.x,
+            y: scroll.y,
+        }
+    }
+
+    fn flush_navigation(&mut self) -> bool {
+        let pending = {
+            let mut queue = self
+                .pending_navigation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *queue)
+        };
+        let mut navigated = false;
+        for url in pending {
+            navigated |= self.navigate_to_book_url(&url);
+        }
+        navigated
+    }
+
+    fn navigate_to_book_url(&mut self, url: &Url) -> bool {
+        let mut base = url.clone();
+        let fragment = base.fragment().map(str::to_string);
+        base.set_fragment(None);
+        let Some(chapter_index) = self
+            .chapter_urls
+            .iter()
+            .position(|chapter_url| *chapter_url == base)
+        else {
+            return false;
+        };
+
+        let section_id = format!("newepub-chapter-{chapter_index}");
+        let Some(section_node) = self.inner.get_element_by_id(&section_id) else {
+            return false;
+        };
+        let target_id = fragment
+            .filter(|fragment| !fragment.is_empty())
+            .and_then(|fragment| {
+                let decoded = percent_decode_str(&fragment).decode_utf8_lossy();
+                let doc: &BaseDocument = &self.inner;
+                TreeTraverser::new_with_root(doc, section_node).find(|&node_id| {
+                    doc.get_node(node_id)
+                        .and_then(|node| node.attr(blitz_dom::local_name!("id")))
+                        .is_some_and(|id| id == decoded)
+                })
+            })
+            .unwrap_or(section_node);
+
+        let before = self.viewport_position();
+        let (current_x, target_y) = {
+            let doc: &BaseDocument = &self.inner;
+            let current = doc.viewport_scroll();
+            let Some(rect) = doc.get_client_bounding_rect(target_id) else {
+                return false;
+            };
+            (current.x, (rect.y + current.y).max(0.0))
+        };
+        self.scroll_viewport_to(current_x, target_y);
+        let after = self.viewport_position();
+        self.record_navigation(before, after);
+        self.update_scrollbar();
+        true
+    }
+
+    fn record_navigation(&mut self, from: ReadingPosition, to: ReadingPosition) {
+        if (from.x - to.x).abs() < 0.5 && (from.y - to.y).abs() < 0.5 {
+            return;
+        }
+        if self.history.is_empty() {
+            self.history.push(from);
+            self.history_index = 0;
+        } else if let Some(current) = self.history.get_mut(self.history_index) {
+            *current = from;
+        }
+        self.history.truncate(self.history_index + 1);
+        self.history.push(to);
+        self.history_index = self.history.len() - 1;
+    }
+
+    fn travel_history(&mut self, delta: isize) -> bool {
+        if self.history.is_empty() {
+            return false;
+        }
+        let target_index = if delta < 0 {
+            self.history_index.checked_sub(delta.unsigned_abs())
+        } else {
+            self.history_index.checked_add(delta as usize)
+        };
+        let Some(target_index) = target_index.filter(|index| *index < self.history.len()) else {
+            return false;
+        };
+
+        let current = self.viewport_position();
+        if let Some(slot) = self.history.get_mut(self.history_index) {
+            *slot = current;
+        }
+        self.history_index = target_index;
+        let target = self.history[target_index];
+        self.scroll_viewport_to(target.x, target.y);
+        self.update_scrollbar();
+        true
     }
 
     fn request_redraw(&self) {
@@ -242,13 +389,18 @@ impl ReaderDocument {
     }
 
     fn handle_scroll_key(&mut self, key: &BlitzKeyEvent) -> bool {
-        let Key::Named(named) = key.key else {
+        let alt = key.modifiers.contains(Modifiers::ALT);
+        let Key::Named(named) = &key.key else {
             return false;
         };
         match named {
+            NamedKey::ArrowLeft if alt => self.travel_history(-1),
+            NamedKey::ArrowRight if alt => self.travel_history(1),
+            NamedKey::BrowserBack | NamedKey::GoBack => self.travel_history(-1),
+            NamedKey::BrowserForward => self.travel_history(1),
             NamedKey::PageDown | NamedKey::PageUp => {
                 let page = f64::from(self.inner.viewport().logical_size().1) * 0.88;
-                let direction = if named == NamedKey::PageDown {
+                let direction = if *named == NamedKey::PageDown {
                     1.0
                 } else {
                     -1.0
@@ -260,7 +412,7 @@ impl ReaderDocument {
             }
             NamedKey::Home | NamedKey::End => {
                 let current = self.inner.viewport_scroll();
-                let y = if named == NamedKey::Home {
+                let y = if *named == NamedKey::Home {
                     0.0
                 } else {
                     self.max_viewport_scroll().1
@@ -424,6 +576,7 @@ impl Document for ReaderDocument {
             EventDriver::new(&mut *doc, NoopEventHandler).handle_ui_event(event);
         }
 
+        self.flush_navigation();
         self.update_scrollbar();
     }
 
@@ -436,8 +589,17 @@ impl Document for ReaderDocument {
         if !has_events {
             return false;
         }
-        let doc: &mut BaseDocument = &mut self.inner;
-        EventDriver::new(&mut *doc, NoopEventHandler).flush_pending_events();
+        let before_position = self.viewport_position();
+        {
+            let doc: &mut BaseDocument = &mut self.inner;
+            EventDriver::new(&mut *doc, NoopEventHandler).flush_pending_events();
+        }
+        let navigated = self.flush_navigation();
+        if !navigated {
+            let after_position = self.viewport_position();
+            self.record_navigation(before_position, after_position);
+            self.update_scrollbar();
+        }
         true
     }
 
@@ -477,6 +639,10 @@ impl Document for ReaderDocument {
             if (current.y - target).abs() > 0.05 {
                 self.scroll_viewport_to(current.x, target);
             }
+            if self.history.is_empty() {
+                self.history.push(self.viewport_position());
+                self.history_index = 0;
+            }
         }
         self.update_scrollbar();
     }
@@ -489,6 +655,20 @@ impl Drop for ReaderDocument {
         }
         let scroll_y = self.inner.viewport_scroll().y;
         let _ = self.positions.record(&self.position_key, scroll_y);
+    }
+}
+
+struct ReaderNavigationProvider {
+    pending: Arc<Mutex<Vec<Url>>>,
+}
+
+impl NavigationProvider for ReaderNavigationProvider {
+    fn navigate_to(&self, options: NavigationOptions) {
+        let mut queue = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.push(options.url);
     }
 }
 

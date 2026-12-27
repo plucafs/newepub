@@ -16,6 +16,7 @@ pub struct Session {
     entry_url: Url,
     window_title: String,
     position_key: String,
+    chapter_urls: Vec<String>,
 }
 
 impl Session {
@@ -27,6 +28,17 @@ impl Session {
         let book_dir = temp.path().join("book");
 
         let book = epub::prepare(epub_path, &book_dir)?;
+        let mut chapter_urls = Vec::with_capacity(book.chapters.len());
+        for chapter in &book.chapters {
+            let source_abs = book_dir.join(&chapter.source_path);
+            let source_url = Url::from_file_path(&source_abs).map_err(|_| {
+                anyhow::anyhow!(
+                    "cannot turn chapter path {} into a file URL",
+                    source_abs.display()
+                )
+            })?;
+            chapter_urls.push(source_url.to_string());
+        }
         let page_path = epub::write_single_page(&book_dir, &book)?;
         let entry_url = Url::from_file_path(&page_path)
             .map_err(|_| anyhow::anyhow!("cannot turn the reading page into a file URL"))?;
@@ -41,6 +53,7 @@ impl Session {
             entry_url,
             window_title: format!("{} — Newepub", book.title),
             position_key,
+            chapter_urls,
         })
     }
 
@@ -58,5 +71,9 @@ impl Session {
 
     pub fn position_key(&self) -> &str {
         &self.position_key
+    }
+
+    pub fn chapter_urls(&self) -> &[String] {
+        &self.chapter_urls
     }
 }
