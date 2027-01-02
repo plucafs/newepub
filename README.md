@@ -1,6 +1,6 @@
 # newepub
 
-A simple EPUB reader for Linux, for readers who want to open a book, see its correct formatting, and return to the same scroll position later.
+A simple EPUB reader for Linu. For readers who want to open a epub, see its correct formatting, and return to the same scroll position later.
 
 ## Features
 
