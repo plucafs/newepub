@@ -12,6 +12,7 @@ mod settings;
 use std::path::PathBuf;
 
 fn main() {
+    platform::normalize_data_dirs();
     if let Err(error) = run() {
         report_fatal_error(&error);
         std::process::exit(1);

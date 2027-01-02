@@ -34,18 +34,25 @@ ARCH=$(uname -m)
     exit 1
 }
 
-# cargo-appimage's default AppRun overwrites XDG_DATA_DIRS when it is unset,
-# hiding the system Vulkan/EGL data needed by the renderer. Keep the normal
-# system data directories and point the bundled libraries at this mount.
+# cargo-appimage's default AppRun overwrites XDG_DATA_DIRS with a malformed
+# value, hiding the system Vulkan/EGL data needed by the renderer. Keep any
+# existing directories and always expose the normal system locations.
 cat >"$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$(readlink -f "$0")")" && pwd)
 export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+DATA_DIRS="${XDG_DATA_DIRS:-}"
+DATA_DIRS="${DATA_DIRS#XDG_DATA_DIRS=}"
+export XDG_DATA_DIRS="${DATA_DIRS:+$DATA_DIRS:}/usr/local/share:/usr/share"
 exec "$HERE/usr/bin/newepub" "$@"
 EOF
 chmod 755 "$APPDIR/AppRun"
+
+if [ "$(head -n 1 "$APPDIR/AppRun")" != "#!/bin/sh" ]; then
+    printf 'build-appimage.sh: AppRun was not replaced with the bundled launcher\n' >&2
+    exit 1
+fi
 
 APPIMAGE_EXTRACT_AND_RUN=1 ARCH="$ARCH" VERSION="$VERSION" \
     appimagetool "$APPDIR" "$APPIMAGE"
