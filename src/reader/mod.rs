@@ -19,6 +19,7 @@ pub struct Session {
     window_title: String,
     position_key: String,
     chapter_urls: Vec<String>,
+    toc_chapter: Option<usize>,
 }
 
 const WELCOME_PAGE_START: &str = r#"<!doctype html>
@@ -221,6 +222,7 @@ impl Session {
             window_title: "Newepub".to_string(),
             position_key: String::new(),
             chapter_urls: Vec::new(),
+            toc_chapter: None,
         })
     }
 
@@ -243,6 +245,7 @@ impl Session {
             })?;
             chapter_urls.push(source_url.to_string());
         }
+        let toc_chapter = book.toc_chapter;
         let page_path = epub::write_single_page(&book_dir, &book)?;
         let entry_url = Url::from_file_path(&page_path)
             .map_err(|_| anyhow::anyhow!("cannot turn the reading page into a file URL"))?;
@@ -258,6 +261,7 @@ impl Session {
             window_title: format!("{} — Newepub", book.title),
             position_key,
             chapter_urls,
+            toc_chapter,
         })
     }
 
@@ -279,6 +283,10 @@ impl Session {
 
     pub fn chapter_urls(&self) -> &[String] {
         &self.chapter_urls
+    }
+
+    pub fn toc_chapter(&self) -> Option<usize> {
+        self.toc_chapter
     }
 }
 

@@ -25,6 +25,9 @@ pub const FIND_CANCEL_ID: &str = "newepub-find-cancel";
 pub const FIND_HISTORY_ID: &str = "newepub-find-history";
 pub const FIND_HISTORY_POPUP_ID: &str = "newepub-find-history-popup";
 pub const FIND_HISTORY_ITEM_PREFIX: &str = "newepub-find-history-item-";
+pub const FIND_HISTORY_DELETE_PREFIX: &str = "newepub-find-history-delete-";
+const HISTORY_DELETE_LABEL: &str = "Delete";
+const HISTORY_CONFIRM_DELETE_LABEL: &str = "Confirm deletion";
 pub const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
 const SEARCH_SLICE: Duration = Duration::from_millis(8);
 
@@ -44,6 +47,7 @@ pub enum FindControl {
     History,
     HistoryPopup,
     HistoryItem,
+    HistoryDelete,
     Bar,
 }
 
@@ -57,6 +61,7 @@ pub struct SearchState {
     history_popup_id: Option<NodeId>,
     open: bool,
     history_open: bool,
+    confirm_history_delete: Option<usize>,
     cancel_visible: bool,
     job: Option<SearchJob>,
     last_input: String,
@@ -142,6 +147,7 @@ impl SearchState {
             history_popup_id: doc.get_element_by_id(FIND_HISTORY_POPUP_ID),
             open: false,
             history_open: false,
+            confirm_history_delete: None,
             cancel_visible: false,
             job: None,
             last_input: String::new(),
@@ -506,9 +512,43 @@ impl SearchState {
         if !self.history_open {
             return;
         }
+        self.reset_history_delete_confirmation(doc);
         self.history_open = false;
         if let Some(popup_id) = self.history_popup_id {
             doc.set_style_property(popup_id, "display", "none");
+        }
+    }
+
+    pub fn refresh_history(&mut self, doc: &mut BaseDocument, recent: &[String]) {
+        if self.history_open {
+            self.show_history(doc, recent);
+        }
+    }
+
+    pub fn confirm_history_delete(&mut self, doc: &mut BaseDocument, index: usize) -> bool {
+        if self.confirm_history_delete == Some(index) {
+            self.reset_history_delete_confirmation(doc);
+            return true;
+        }
+        self.reset_history_delete_confirmation(doc);
+        let delete_id = doc.get_element_by_id(&format!("{FIND_HISTORY_DELETE_PREFIX}{index}"));
+        if let Some(delete_id) = delete_id {
+            self.confirm_history_delete = Some(index);
+            set_element_text(doc, Some(delete_id), HISTORY_CONFIRM_DELETE_LABEL);
+            set_class(doc, delete_id, "newepub-find-history-delete is-confirming");
+        }
+        false
+    }
+
+    pub fn reset_history_delete_confirmation(&mut self, doc: &mut BaseDocument) {
+        let Some(index) = self.confirm_history_delete.take() else {
+            return;
+        };
+        if let Some(delete_id) =
+            doc.get_element_by_id(&format!("{FIND_HISTORY_DELETE_PREFIX}{index}"))
+        {
+            set_element_text(doc, Some(delete_id), HISTORY_DELETE_LABEL);
+            set_class(doc, delete_id, "newepub-find-history-delete");
         }
     }
 
@@ -516,6 +556,7 @@ impl SearchState {
         let Some(popup_id) = self.history_popup_id else {
             return;
         };
+        self.confirm_history_delete = None;
         {
             let mut mutations = doc.mutate();
             mutations.remove_and_drop_all_children(popup_id);
@@ -532,6 +573,13 @@ impl SearchState {
                 mutations.append_children(popup_id, &[empty]);
             } else {
                 for (index, query) in recent.iter().enumerate() {
+                    let row = mutations.create_element(
+                        QualName::new(None, ns!(html), LocalName::from("div")),
+                        vec![Attribute {
+                            name: qual_name!("class"),
+                            value: "newepub-find-history-row".to_string(),
+                        }],
+                    );
                     let item = mutations.create_element(
                         QualName::new(None, ns!(html), LocalName::from("button")),
                         vec![
@@ -551,7 +599,31 @@ impl SearchState {
                     );
                     let text = mutations.create_text_node(query);
                     mutations.append_children(item, &[text]);
-                    mutations.append_children(popup_id, &[item]);
+                    let delete = mutations.create_element(
+                        QualName::new(None, ns!(html), LocalName::from("button")),
+                        vec![
+                            Attribute {
+                                name: qual_name!("id"),
+                                value: format!("{FIND_HISTORY_DELETE_PREFIX}{index}"),
+                            },
+                            Attribute {
+                                name: qual_name!("type"),
+                                value: "button".to_string(),
+                            },
+                            Attribute {
+                                name: qual_name!("class"),
+                                value: "newepub-find-history-delete".to_string(),
+                            },
+                            Attribute {
+                                name: qual_name!("title"),
+                                value: "Remove search".to_string(),
+                            },
+                        ],
+                    );
+                    let delete_text = mutations.create_text_node(HISTORY_DELETE_LABEL);
+                    mutations.append_children(delete, &[delete_text]);
+                    mutations.append_children(row, &[item, delete]);
+                    mutations.append_children(popup_id, &[row]);
                 }
             }
             mutations.flush();
@@ -595,7 +667,7 @@ impl SearchState {
         let mut min_y = f64::INFINITY;
         let mut max_y = f64::NEG_INFINITY;
         for fragment in &marks.fragments {
-            if let Some(rect) = doc.get_client_bounding_rect(*fragment) {
+            if let Some(rect) = super::dom::client_bounding_rect(doc, *fragment) {
                 min_y = min_y.min(rect.y);
                 max_y = max_y.max(rect.y + rect.height);
             }
@@ -695,7 +767,9 @@ pub fn control_at(doc: &BaseDocument, x: f32, y: f32) -> Option<FindControl> {
     while let Some(node_id) = current {
         let node = doc.get_node(node_id)?;
         if let Some(id) = node.attr(blitz_dom::local_name!("id")) {
-            let control = if id.starts_with(FIND_HISTORY_ITEM_PREFIX) {
+            let control = if id.starts_with(FIND_HISTORY_DELETE_PREFIX) {
+                Some(FindControl::HistoryDelete)
+            } else if id.starts_with(FIND_HISTORY_ITEM_PREFIX) {
                 Some(FindControl::HistoryItem)
             } else {
                 match id {
@@ -727,6 +801,20 @@ pub fn history_item_index_at(doc: &BaseDocument, x: f32, y: f32) -> Option<usize
         let node = doc.get_node(node_id)?;
         if let Some(id) = node.attr(blitz_dom::local_name!("id"))
             && let Some(index) = id.strip_prefix(FIND_HISTORY_ITEM_PREFIX)
+        {
+            return index.parse().ok();
+        }
+        current = node.parent;
+    }
+    None
+}
+
+pub fn history_delete_index_at(doc: &BaseDocument, x: f32, y: f32) -> Option<usize> {
+    let mut current = doc.element_from_point(x, y);
+    while let Some(node_id) = current {
+        let node = doc.get_node(node_id)?;
+        if let Some(id) = node.attr(blitz_dom::local_name!("id"))
+            && let Some(index) = id.strip_prefix(FIND_HISTORY_DELETE_PREFIX)
         {
             return index.parse().ok();
         }
@@ -1359,6 +1447,42 @@ mod tests {
         assert_eq!(search.matches.len(), 4);
         assert_eq!(count_text(&doc), "1 of 4");
         search.close(&mut doc);
+    }
+
+    #[test]
+    fn confirms_recent_search_deletion_in_two_steps() {
+        let mut doc = document();
+        doc.resolve_at_time_origin();
+        let mut search = SearchState::new(&doc);
+        search.open(&mut doc);
+        let recent = vec!["keeper".to_string(), "lantern".to_string()];
+        search.toggle_history(&mut doc, &recent);
+        let delete0 = doc
+            .get_element_by_id("newepub-find-history-delete-0")
+            .unwrap();
+        let delete1 = doc
+            .get_element_by_id("newepub-find-history-delete-1")
+            .unwrap();
+        let label = |doc: &HtmlDocument, id: NodeId| doc.get_node(id).unwrap().text_content();
+        assert_eq!(label(&doc, delete0), "Delete");
+
+        assert!(!search.confirm_history_delete(&mut doc, 0));
+        assert_eq!(label(&doc, delete0), "Confirm deletion");
+        assert!(!search.confirm_history_delete(&mut doc, 1));
+        assert_eq!(label(&doc, delete0), "Delete");
+        assert_eq!(label(&doc, delete1), "Confirm deletion");
+        assert!(search.confirm_history_delete(&mut doc, 1));
+
+        let remaining = vec!["keeper".to_string()];
+        search.refresh_history(&mut doc, &remaining);
+        let new_delete = doc
+            .get_element_by_id("newepub-find-history-delete-0")
+            .unwrap();
+        assert_eq!(label(&doc, new_delete), "Delete");
+        assert!(
+            doc.get_element_by_id("newepub-find-history-item-1")
+                .is_none()
+        );
     }
 
     #[test]

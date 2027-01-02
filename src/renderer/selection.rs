@@ -4,13 +4,11 @@ use blitz_dom::{BaseDocument, NodeId, local_name};
 
 pub const SELECTION_MENU_ID: &str = "newepub-selection-menu";
 pub const SELECTION_COPY_ID: &str = "newepub-selection-copy";
-pub const SELECTION_FIND_ID: &str = "newepub-selection-find";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionControl {
     Menu,
     Copy,
-    FindText,
 }
 
 pub struct SelectionMenuState {
@@ -36,7 +34,7 @@ impl SelectionMenuState {
         };
         let viewport = doc.viewport().logical_size();
         let menu_width = 156.0;
-        let menu_height = 66.0;
+        let menu_height = 38.0;
         let left = x.min(f64::from(viewport.0) - menu_width - 12.0).max(8.0);
         let top = y.min(f64::from(viewport.1) - menu_height - 12.0).max(8.0);
         let left_value = format!("{left:.1}px");
@@ -65,7 +63,6 @@ pub fn control_at(doc: &BaseDocument, x: f32, y: f32) -> Option<SelectionControl
         if let Some(id) = node.attr(local_name!("id")) {
             match id {
                 SELECTION_COPY_ID => return Some(SelectionControl::Copy),
-                SELECTION_FIND_ID => return Some(SelectionControl::FindText),
                 SELECTION_MENU_ID => return Some(SelectionControl::Menu),
                 _ => {}
             }
@@ -88,7 +85,6 @@ mod tests {
             r#"<!doctype html><html><body>
                 <div id="newepub-selection-menu" style="display:none">
                     <button id="newepub-selection-copy">Copy</button>
-                    <button id="newepub-selection-find">Find this text</button>
                 </div>
             </body></html>"#,
             DocumentConfig {

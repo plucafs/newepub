@@ -1,4 +1,5 @@
 mod app;
+mod book_settings;
 mod epub;
 mod positions;
 mod reader;

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-const SETTINGS_VERSION: u32 = 3;
+const SETTINGS_VERSION: u32 = 5;
 const MAX_RECENT_SEARCHES: usize = 10;
 pub(crate) const MAX_RECENT_BOOKS: usize = 30;
 
@@ -213,6 +213,15 @@ impl SettingsStore {
         self.save_preserving_disk_globals()
     }
 
+    pub fn remove_recent_search(&mut self, query: &str) -> Result<()> {
+        let previous_len = self.recent_searches.len();
+        self.recent_searches.retain(|existing| existing != query);
+        if self.recent_searches.len() == previous_len {
+            return Ok(());
+        }
+        self.save_preserving_disk_globals()
+    }
+
     fn disk_zoom(&self) -> Option<f32> {
         Self::read_file(&self.path)
             .map(|file| file.zoom)
@@ -305,6 +314,19 @@ mod tests {
 
         store.set_dark_mode(false).unwrap();
         assert!(!SettingsStore::load_from(path).dark_mode());
+    }
+
+    #[test]
+    fn removes_a_recent_search() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config").join("settings.json");
+        let mut store = SettingsStore::load_from(path.clone());
+        store.add_recent_search("keeper").unwrap();
+        store.add_recent_search("lantern").unwrap();
+        store.remove_recent_search("keeper").unwrap();
+
+        let reloaded = SettingsStore::load_from(path);
+        assert_eq!(reloaded.recent_searches(), &["lantern".to_string()]);
     }
 
     #[test]

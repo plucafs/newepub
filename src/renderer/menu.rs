@@ -28,6 +28,8 @@ pub const MENU_EDIT_ID: &str = "newepub-menu-edit";
 pub const MENU_EDIT_POPUP_ID: &str = "newepub-menu-edit-popup";
 pub const MENU_DARK_ID: &str = "newepub-menu-dark";
 pub const MENU_DARK_LABEL_ID: &str = "newepub-menu-dark-label";
+pub const MENU_FORCE_DARK_ID: &str = "newepub-menu-force-dark";
+pub const MENU_FORCE_DARK_LABEL_ID: &str = "newepub-menu-force-dark-label";
 pub const MENU_ZOOM_IN_ID: &str = "newepub-menu-zoom-in";
 pub const MENU_ZOOM_OUT_ID: &str = "newepub-menu-zoom-out";
 pub const MENU_ZOOM_RESET_ID: &str = "newepub-menu-zoom-reset";
@@ -35,6 +37,7 @@ pub const MENU_FULLSCREEN_ID: &str = "newepub-menu-fullscreen";
 pub const MENU_FULLSCREEN_LABEL_ID: &str = "newepub-menu-fullscreen-label";
 pub const MENU_LINE_SIZE_ID: &str = "newepub-menu-line-size";
 pub const MENU_FIND_ID: &str = "newepub-menu-find";
+pub const MENU_TOC_ID: &str = "newepub-menu-toc";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuControl {
@@ -50,12 +53,14 @@ pub enum MenuControl {
     RecentBook(usize),
     RecentDelete(usize),
     DarkMode,
+    ForceDarkText,
     ZoomIn,
     ZoomOut,
     ZoomReset,
     Fullscreen,
     LineSize,
     Find,
+    Toc,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,15 +82,17 @@ pub struct MenuState {
     edit_id: Option<NodeId>,
     edit_popup_id: Option<NodeId>,
     dark_label_id: Option<NodeId>,
+    force_dark_label_id: Option<NodeId>,
     fullscreen_id: Option<NodeId>,
     fullscreen_label_id: Option<NodeId>,
     open: Option<OpenMenu>,
     dark: bool,
+    force_dark_text: bool,
 }
 
 impl MenuState {
-    pub fn new(doc: &mut BaseDocument, dark: bool) -> Self {
-        let mut state = Self {
+    pub fn new(doc: &mut BaseDocument, dark: bool, force_dark_text: bool) -> Self {
+        let state = Self {
             view_id: doc.get_element_by_id(MENU_VIEW_ID),
             view_popup_id: doc.get_element_by_id(MENU_VIEW_POPUP_ID),
             file_id: doc.get_element_by_id(MENU_FILE_ID),
@@ -104,14 +111,16 @@ impl MenuState {
             edit_id: doc.get_element_by_id(MENU_EDIT_ID),
             edit_popup_id: doc.get_element_by_id(MENU_EDIT_POPUP_ID),
             dark_label_id: doc.get_element_by_id(MENU_DARK_LABEL_ID),
+            force_dark_label_id: doc.get_element_by_id(MENU_FORCE_DARK_LABEL_ID),
             fullscreen_id: doc.get_element_by_id(MENU_FULLSCREEN_ID),
             fullscreen_label_id: doc.get_element_by_id(MENU_FULLSCREEN_LABEL_ID),
             open: None,
-            dark: false,
+            dark,
+            force_dark_text,
         };
-        if dark {
-            state.toggle_dark(doc);
-        }
+        state.apply_root_classes(doc);
+        state.update_dark_item(doc);
+        state.update_force_dark_item(doc);
         state
     }
 
@@ -121,6 +130,10 @@ impl MenuState {
 
     pub fn is_dark(&self) -> bool {
         self.dark
+    }
+
+    pub fn is_force_dark(&self) -> bool {
+        self.force_dark_text
     }
 
     #[cfg(test)]
@@ -289,50 +302,95 @@ impl MenuState {
         mutations.flush();
     }
 
-    pub fn toggle_dark(&mut self, doc: &mut BaseDocument) {
-        self.dark = !self.dark;
+    fn apply_root_classes(&self, doc: &mut BaseDocument) {
         let root_id = doc.root_element().id;
-        let label = if self.dark {
-            "✓ Dark mode"
-        } else {
-            "Dark mode"
-        };
-        let label_id = self.dark_label_id;
-        let text_id = label_id.and_then(|id| {
-            doc.get_node(id)
-                .and_then(|node| node.children.first().copied())
-                .filter(|child| doc.get_node(*child).is_some_and(|node| node.is_text_node()))
-        });
-        let dark_id = doc.get_element_by_id(MENU_DARK_ID);
-
-        let mut mutations = doc.mutate();
-        mutations.set_attribute(
-            root_id,
-            qual_name!("class"),
-            if self.dark { "newepub-dark" } else { "" },
-        );
-        if let Some(dark_id) = dark_id {
-            mutations.set_attribute(
-                dark_id,
-                qual_name!("class"),
-                if self.dark { "is-active" } else { "" },
-            );
-            mutations.set_attribute(
-                dark_id,
-                qual_name!("aria-checked"),
-                if self.dark { "true" } else { "false" },
-            );
+        let mut classes = String::new();
+        if self.dark {
+            classes.push_str("newepub-dark");
         }
-        if let Some(label_id) = label_id {
-            if let Some(text_id) = text_id {
-                mutations.set_node_text(text_id, label);
-            } else {
-                let text_node = mutations.create_text_node(label);
-                mutations.replace_children(label_id, &[text_node]);
+        if self.force_dark_text {
+            if !classes.is_empty() {
+                classes.push(' ');
             }
+            classes.push_str("newepub-force-dark-text");
         }
+        let mut mutations = doc.mutate();
+        mutations.set_attribute(root_id, qual_name!("class"), &classes);
         mutations.flush();
     }
+
+    fn update_dark_item(&self, doc: &mut BaseDocument) {
+        set_checkable_item(
+            doc,
+            doc.get_element_by_id(MENU_DARK_ID),
+            self.dark_label_id,
+            self.dark,
+            "Dark mode",
+        );
+    }
+
+    fn update_force_dark_item(&self, doc: &mut BaseDocument) {
+        set_checkable_item(
+            doc,
+            doc.get_element_by_id(MENU_FORCE_DARK_ID),
+            self.force_dark_label_id,
+            self.force_dark_text,
+            "Force dark text",
+        );
+    }
+
+    pub fn toggle_dark(&mut self, doc: &mut BaseDocument) {
+        self.dark = !self.dark;
+        self.apply_root_classes(doc);
+        self.update_dark_item(doc);
+    }
+
+    pub fn toggle_force_dark(&mut self, doc: &mut BaseDocument) {
+        self.force_dark_text = !self.force_dark_text;
+        self.apply_root_classes(doc);
+        self.update_force_dark_item(doc);
+    }
+}
+
+fn set_checkable_item(
+    doc: &mut BaseDocument,
+    item_id: Option<NodeId>,
+    label_id: Option<NodeId>,
+    active: bool,
+    base_label: &str,
+) {
+    let text_id = label_id.and_then(|id| {
+        doc.get_node(id)
+            .and_then(|node| node.children.first().copied())
+            .filter(|child| doc.get_node(*child).is_some_and(|node| node.is_text_node()))
+    });
+    let label = if active {
+        format!("✓ {base_label}")
+    } else {
+        base_label.to_string()
+    };
+    let mut mutations = doc.mutate();
+    if let Some(item_id) = item_id {
+        mutations.set_attribute(
+            item_id,
+            qual_name!("class"),
+            if active { "is-active" } else { "" },
+        );
+        mutations.set_attribute(
+            item_id,
+            qual_name!("aria-checked"),
+            if active { "true" } else { "false" },
+        );
+    }
+    if let Some(label_id) = label_id {
+        if let Some(text_id) = text_id {
+            mutations.set_node_text(text_id, &label);
+        } else {
+            let text_node = mutations.create_text_node(&label);
+            mutations.replace_children(label_id, &[text_node]);
+        }
+    }
+    mutations.flush();
 }
 
 fn parse_recent_book_control(id: &str) -> Option<MenuControl> {
@@ -368,7 +426,9 @@ pub fn control_at(doc: &BaseDocument, x: f32, y: f32) -> Option<MenuControl> {
                 MENU_RECENT_ID => Some(MenuControl::Recent),
                 id if id.starts_with(RECENT_BOOK_ID_PREFIX) => parse_recent_book_control(id),
                 id if id.starts_with(RECENT_DELETE_ID_PREFIX) => parse_recent_delete_control(id),
+                MENU_TOC_ID => Some(MenuControl::Toc),
                 MENU_DARK_ID => Some(MenuControl::DarkMode),
+                MENU_FORCE_DARK_ID => Some(MenuControl::ForceDarkText),
                 MENU_ZOOM_IN_ID => Some(MenuControl::ZoomIn),
                 MENU_ZOOM_OUT_ID => Some(MenuControl::ZoomOut),
                 MENU_ZOOM_RESET_ID => Some(MenuControl::ZoomReset),
@@ -414,6 +474,7 @@ mod tests {
                     <div id="newepub-menu-view-popup" style="display:none">
                         <button id="newepub-menu-fullscreen" aria-checked="false"><span id="newepub-menu-fullscreen-label">Fullscreen</span></button>
                         <button id="newepub-menu-dark" aria-checked="false"><span id="newepub-menu-dark-label">Dark mode</span></button>
+                        <button id="newepub-menu-force-dark" aria-checked="false"><span id="newepub-menu-force-dark-label">Force dark text</span></button>
                     </div>
                     <button id="newepub-menu-edit" aria-expanded="false">Edit</button>
                     <div id="newepub-menu-edit-popup" style="display:none">
@@ -432,7 +493,7 @@ mod tests {
     fn opens_popups_and_toggles_dark_mode() {
         let mut doc = document();
         doc.resolve_at_time_origin();
-        let mut menu = MenuState::new(&mut doc, false);
+        let mut menu = MenuState::new(&mut doc, false, false);
         assert!(!menu.is_open());
 
         menu.toggle_file(&mut doc);
@@ -474,17 +535,38 @@ mod tests {
             Some("✓ Dark mode")
         );
 
+        menu.toggle_force_dark(&mut doc);
+        let force = doc.get_element_by_id(MENU_FORCE_DARK_ID).unwrap();
+        assert_eq!(
+            doc.get_node(root)
+                .and_then(|node| node.attr(local_name!("class"))),
+            Some("newepub-dark newepub-force-dark-text")
+        );
+        assert_eq!(
+            doc.get_node(force)
+                .map(|node| node.text_content())
+                .as_deref(),
+            Some("✓ Force dark text")
+        );
+
         menu.toggle_dark(&mut doc);
         assert_eq!(
             doc.get_node(root)
                 .and_then(|node| node.attr(local_name!("class"))),
-            Some("")
+            Some("newepub-force-dark-text")
         );
         assert_eq!(
             doc.get_node(dark)
                 .map(|node| node.text_content())
                 .as_deref(),
             Some("Dark mode")
+        );
+
+        menu.toggle_force_dark(&mut doc);
+        assert_eq!(
+            doc.get_node(root)
+                .and_then(|node| node.attr(local_name!("class"))),
+            Some("")
         );
 
         menu.set_fullscreen_state(&mut doc, true);
@@ -509,7 +591,7 @@ mod tests {
     fn lists_recent_books_and_toggles_the_submenu() {
         let mut doc = document();
         doc.resolve_at_time_origin();
-        let mut menu = MenuState::new(&mut doc, false);
+        let mut menu = MenuState::new(&mut doc, false, false);
         menu.toggle_file(&mut doc);
         let books = vec!["/tmp/a.epub".to_string(), "/tmp/shelf/b.epub".to_string()];
         menu.set_recent_books(&mut doc, &books);
@@ -620,7 +702,7 @@ mod tests {
     fn starts_with_persisted_dark_mode() {
         let mut doc = document();
         doc.resolve_at_time_origin();
-        let menu = MenuState::new(&mut doc, true);
+        let menu = MenuState::new(&mut doc, true, false);
         assert!(menu.is_dark());
         let root = doc.root_element().id;
         assert_eq!(

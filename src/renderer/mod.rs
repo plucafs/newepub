@@ -28,8 +28,8 @@ use blitz_shell::{
     create_default_event_loop,
 };
 use blitz_traits::events::{
-    BlitzKeyEvent, BlitzPointerId, BlitzWheelEvent, MouseEventButton, MouseEventButtons, UiEvent,
-    UiEventData,
+    BlitzKeyEvent, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent, MouseEventButton,
+    MouseEventButtons, UiEvent, UiEventData,
 };
 use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
@@ -45,10 +45,12 @@ use winit::keyboard::{Key as WinitKey, NamedKey as WinitNamedKey};
 use winit::monitor::Fullscreen;
 use winit::window::{WindowAttributes, WindowId};
 
+use crate::book_settings::BookSettingsStore;
 use crate::positions::PositionStore;
 use crate::reader::Session;
 use crate::settings::SettingsStore;
 
+mod dom;
 mod line_size;
 mod loading;
 mod menu;
@@ -75,6 +77,7 @@ const SCROLLBAR_WIDTH: f64 = 12.0;
 const MIN_THUMB_HEIGHT: f64 = 32.0;
 const AUTOSCROLL_DEADZONE: f64 = 4.0;
 const AUTOSCROLL_SPEED_PER_PIXEL: f64 = 1.8;
+const WHEEL_SCROLL_FACTOR: f64 = 1.5;
 const MIN_ZOOM: f32 = 0.5;
 const MAX_ZOOM: f32 = 3.0;
 const ZOOM_STEP: f32 = 0.1;
@@ -190,6 +193,7 @@ fn build_reader_document(
         proxy,
         session.position_key().to_string(),
         chapter_urls,
+        session.toc_chapter(),
         pending_navigation,
         Arc::clone(&channels.history_requests),
         Arc::clone(&channels.search_wakeup),
@@ -581,6 +585,7 @@ struct ReaderDocument {
     pending_initial_zoom: Option<f32>,
     pending_zoom_anchor: Option<f64>,
     chapter_urls: Vec<Url>,
+    toc_chapter: Option<usize>,
     pending_navigation: Arc<Mutex<Vec<Url>>>,
     history_requests: Arc<Mutex<Vec<isize>>>,
     search_wakeup: Arc<Mutex<Option<Instant>>>,
@@ -604,6 +609,7 @@ struct ReaderDocument {
     history_forward_id: Option<NodeId>,
     history_button_state: Option<(bool, String, bool, String)>,
     settings: SettingsStore,
+    book_settings: BookSettingsStore,
     last_recent_sync: Instant,
     wheel_zoom_delta: f64,
     selection_menu: SelectionMenuState,
@@ -624,6 +630,15 @@ enum ZoomAction {
     In,
     Out,
     Reset,
+}
+
+fn scale_wheel_delta(delta: &mut BlitzWheelDelta) {
+    match delta {
+        BlitzWheelDelta::Lines(x, y) | BlitzWheelDelta::Pixels(x, y) => {
+            *x *= WHEEL_SCROLL_FACTOR;
+            *y *= WHEEL_SCROLL_FACTOR;
+        }
+    }
 }
 
 fn zoom_action_for_key(key: &BlitzKeyEvent) -> Option<ZoomAction> {
@@ -705,10 +720,6 @@ fn apply_pending_initial_zoom(doc: &mut BaseDocument, pending: &mut Option<f32>)
     if (doc.viewport().zoom() - zoom).abs() > f32::EPSILON {
         doc.zoom_to(zoom);
     }
-}
-
-fn normalize_selection_query(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn target_scroll_y(rect_y: f64, current_scroll_y: f64) -> f64 {
@@ -847,6 +858,7 @@ impl ReaderDocument {
         proxy: BlitzShellProxy,
         position_key: String,
         chapter_urls: Vec<Url>,
+        toc_chapter: Option<usize>,
         pending_navigation: Arc<Mutex<Vec<Url>>>,
         history_requests: Arc<Mutex<Vec<isize>>>,
         search_wakeup: Arc<Mutex<Option<Instant>>>,
@@ -859,6 +871,8 @@ impl ReaderDocument {
         let indicator_id = inner.get_element_by_id("newepub-autoscroll-indicator");
         let positions = PositionStore::load();
         let settings = SettingsStore::load();
+        let book_settings = BookSettingsStore::load();
+        let force_dark_text = book_settings.force_dark_text(&position_key);
         let restore_scroll_y = Some(positions.scroll_y(&position_key));
         let search = SearchState::new(&inner);
         let selection_menu = SelectionMenuState::new(&inner);
@@ -868,7 +882,7 @@ impl ReaderDocument {
         if welcome.is_none() {
             line_size::apply_line_length(&mut inner, settings.line_length());
         }
-        let mut menu = MenuState::new(&mut inner, settings.dark_mode());
+        let mut menu = MenuState::new(&mut inner, settings.dark_mode(), force_dark_text);
         menu.set_recent_books(&mut inner, settings.recent_books());
         if let Some(welcome) = welcome.as_mut() {
             welcome.set_recent_books(&mut inner, settings.recent_books());
@@ -894,6 +908,7 @@ impl ReaderDocument {
             pending_initial_zoom,
             pending_zoom_anchor: None,
             chapter_urls,
+            toc_chapter,
             pending_navigation,
             history_requests,
             search_wakeup,
@@ -917,6 +932,7 @@ impl ReaderDocument {
             history_forward_id,
             history_button_state: None,
             settings,
+            book_settings,
             last_recent_sync: Instant::now(),
             wheel_zoom_delta: 0.0,
             selection_menu,
@@ -1039,7 +1055,7 @@ impl ReaderDocument {
         let (current_x, target_y) = {
             let doc: &BaseDocument = &self.inner;
             let current = doc.viewport_scroll();
-            let Some(rect) = doc.get_client_bounding_rect(target_id) else {
+            let Some(rect) = dom::client_bounding_rect(doc, target_id) else {
                 return false;
             };
             (current.x, target_scroll_y(rect.y, current.y))
@@ -1071,7 +1087,7 @@ impl ReaderDocument {
 
     fn scroll_node_to_center(&mut self, node_id: NodeId) {
         let current = self.inner.viewport_scroll();
-        let Some(rect) = self.inner.get_client_bounding_rect(node_id) else {
+        let Some(rect) = dom::client_bounding_rect(&self.inner, node_id) else {
             return;
         };
         let viewport_height = f64::from(self.inner.viewport().logical_size().1);
@@ -1181,6 +1197,17 @@ impl ReaderDocument {
             return false;
         };
 
+        self.navigate_to_chapter_target(chapter_index, fragment.as_deref())
+    }
+
+    fn navigate_to_toc(&mut self) -> bool {
+        let Some(chapter_index) = self.toc_chapter else {
+            return false;
+        };
+        self.navigate_to_chapter_target(chapter_index, None)
+    }
+
+    fn navigate_to_chapter_target(&mut self, chapter_index: usize, fragment: Option<&str>) -> bool {
         let section_id = format!("newepub-chapter-{chapter_index}");
         let Some(section_node) = self.inner.get_element_by_id(&section_id) else {
             return false;
@@ -1188,7 +1215,7 @@ impl ReaderDocument {
         let target_id = fragment
             .filter(|fragment| !fragment.is_empty())
             .and_then(|fragment| {
-                let decoded = percent_decode_str(&fragment).decode_utf8_lossy();
+                let decoded = percent_decode_str(fragment).decode_utf8_lossy();
                 let doc: &BaseDocument = &self.inner;
                 TreeTraverser::new_with_root(doc, section_node).find(|&node_id| {
                     doc.get_node(node_id)
@@ -1202,7 +1229,7 @@ impl ReaderDocument {
         let (current_x, target_y) = {
             let doc: &BaseDocument = &self.inner;
             let current = doc.viewport_scroll();
-            let Some(rect) = doc.get_client_bounding_rect(target_id) else {
+            let Some(rect) = dom::client_bounding_rect(doc, target_id) else {
                 return false;
             };
             (current.x, target_scroll_y(rect.y, current.y))
@@ -1809,6 +1836,20 @@ impl ReaderDocument {
         self.request_redraw();
     }
 
+    fn toggle_force_dark_text(&mut self) {
+        if self.position_key.is_empty() {
+            return;
+        }
+        self.menu.toggle_force_dark(&mut self.inner);
+        if let Err(error) = self
+            .book_settings
+            .set_force_dark_text(&self.position_key, self.menu.is_force_dark())
+        {
+            eprintln!("newepub: could not save book settings: {error:#}");
+        }
+        self.request_redraw();
+    }
+
     fn handle_wheel_zoom(&mut self, wheel: &BlitzWheelEvent) -> bool {
         let (_, delta_y) = wheel.delta.to_pixels(48.0);
         if delta_y.is_finite() && delta_y != 0.0 {
@@ -1889,18 +1930,6 @@ impl ReaderDocument {
                             .send_event(BlitzShellEvent::SetClipboardText { text });
                     }
                 }
-                SelectionControl::FindText => {
-                    if let Some(text) = self.inner.get_selected_text() {
-                        let query = normalize_selection_query(&text);
-                        if !query.is_empty() {
-                            self.inner.clear_text_selection();
-                            self.search.open(&mut self.inner);
-                            self.search.apply_history_query(&mut self.inner, &query);
-                            self.clear_search_debounce();
-                            self.record_current_search();
-                        }
-                    }
-                }
                 SelectionControl::Menu => {}
             }
             self.selection_menu.close(&mut self.inner);
@@ -1929,6 +1958,10 @@ impl ReaderDocument {
                 MenuControl::File => self.menu.toggle_file(&mut self.inner),
                 MenuControl::View => self.menu.toggle_view(&mut self.inner),
                 MenuControl::Edit => self.menu.toggle_edit(&mut self.inner),
+                MenuControl::Toc => {
+                    self.menu.close(&mut self.inner);
+                    self.navigate_to_toc();
+                }
                 MenuControl::Open => {
                     self.menu.close(&mut self.inner);
                     self.choose_and_queue_book();
@@ -1950,6 +1983,10 @@ impl ReaderDocument {
                 MenuControl::DarkMode => {
                     self.menu.close(&mut self.inner);
                     self.toggle_dark_mode();
+                }
+                MenuControl::ForceDarkText => {
+                    self.menu.close(&mut self.inner);
+                    self.toggle_force_dark_text();
                 }
                 MenuControl::ZoomIn => {
                     self.menu.close(&mut self.inner);
@@ -2048,6 +2085,21 @@ impl ReaderDocument {
                     {
                         self.search.apply_history_query(&mut self.inner, &query);
                         self.record_current_search();
+                    }
+                }
+                FindControl::HistoryDelete => {
+                    if let Some(index) =
+                        search::history_delete_index_at(&self.inner, x as f32, y as f32)
+                        && self.search.confirm_history_delete(&mut self.inner, index)
+                    {
+                        let query = self.settings.recent_searches().get(index).cloned();
+                        if let Some(query) = query
+                            && let Err(error) = self.settings.remove_recent_search(&query)
+                        {
+                            eprintln!("newepub: could not save search history: {error:#}");
+                        }
+                        let recent = self.settings.recent_searches().to_vec();
+                        self.search.refresh_history(&mut self.inner, &recent);
                     }
                 }
                 FindControl::HistoryPopup => {}
@@ -2254,7 +2306,12 @@ impl Document for ReaderDocument {
         DocGuardMut::Ref(&mut self.inner)
     }
 
-    fn handle_ui_event(&mut self, event: UiEvent) {
+    fn handle_ui_event(&mut self, mut event: UiEvent) {
+        if let UiEventData::Wheel(wheel) = &mut event.data
+            && !wheel.mods.contains(Modifiers::CONTROL)
+        {
+            scale_wheel_delta(&mut wheel.delta);
+        }
         let mut pending_touch_tap = None;
         let handled = match &event.data {
             UiEventData::Wheel(wheel) if wheel.mods.contains(Modifiers::CONTROL) => {
@@ -2859,12 +2916,14 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_selection_text_for_find() {
-        assert_eq!(
-            normalize_selection_query("  first line\nsecond   word\t"),
-            "first line second word"
-        );
-        assert_eq!(normalize_selection_query("   "), "");
+    fn scales_non_control_wheel_scroll_delta() {
+        let mut lines = BlitzWheelDelta::Lines(1.0, -2.0);
+        scale_wheel_delta(&mut lines);
+        assert!(matches!(lines, BlitzWheelDelta::Lines(x, y) if x == 1.5 && y == -3.0));
+
+        let mut pixels = BlitzWheelDelta::Pixels(10.0, 20.0);
+        scale_wheel_delta(&mut pixels);
+        assert!(matches!(pixels, BlitzWheelDelta::Pixels(x, y) if x == 15.0 && y == 30.0));
     }
 
     #[test]

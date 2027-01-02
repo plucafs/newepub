@@ -606,7 +606,7 @@ fn text_point_near(doc: &BaseDocument, x: f32, y: f32, fallback: TextPoint) -> T
     let mut cx = x.clamp(1.0, f32::from(viewport.0) - 1.0);
     let cy = y.clamp(MENU_BAR_HEIGHT as f32 + 1.0, f32::from(viewport.1) - 1.0);
     if let Some(body_id) = doc.find_body_node().map(|node| node.id)
-        && let Some(rect) = doc.get_client_bounding_rect(body_id)
+        && let Some(rect) = super::dom::client_bounding_rect(doc, body_id)
         && rect.width > 2.0
     {
         let left = rect.x as f32 + 1.0;
@@ -628,10 +628,10 @@ fn compare_text_points(doc: &BaseDocument, a: TextPoint, b: TextPoint) -> Orderi
     if a.node == b.node {
         return a.offset.cmp(&b.offset);
     }
-    let Some(ra) = doc.get_client_bounding_rect(a.node) else {
+    let Some(ra) = super::dom::client_bounding_rect(doc, a.node) else {
         return Ordering::Equal;
     };
-    let Some(rb) = doc.get_client_bounding_rect(b.node) else {
+    let Some(rb) = super::dom::client_bounding_rect(doc, b.node) else {
         return Ordering::Equal;
     };
     if (ra.y - rb.y).abs() > 0.5 {

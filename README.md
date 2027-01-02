@@ -10,7 +10,7 @@ A simple EPUB reader for Linu. For readers who want to open a epub, see its corr
 - Back and Forward buttons and `Alt+Left` / `Alt+Right` for reading history
 - Whole-book find with `Ctrl+F`, match case, whole word, and search history
 - Table of contents, cross-chapter links, footnotes, endnotes, and citations
-- Text selection with copy and search
+- Text selection with copy
 - Zoom, dark mode, and line length settings saved globally
 
 ## Download

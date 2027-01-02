@@ -17,7 +17,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use lol_html::{RewriteStrSettings, element, rewrite_str};
 use percent_encoding::percent_decode_str;
 use regex::{Captures, Regex};
-use roxmltree::Document;
+use roxmltree::{Document, ParsingOptions};
 use url::Url;
 
 use crate::settings::MAX_RECENT_BOOKS;
@@ -29,11 +29,20 @@ pub struct Chapter {
     pub source_path: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TocEntry {
+    label: String,
+    chapter_index: usize,
+    fragment: Option<String>,
+    depth: usize,
+}
+
 /// Metadata and reading order extracted from an EPUB package document.
 #[derive(Debug, Clone)]
 pub struct Book {
     pub title: String,
     pub chapters: Vec<Chapter>,
+    pub toc_chapter: Option<usize>,
     cover: CoverInfo,
 }
 
@@ -267,14 +276,337 @@ fn parse_package(book_dir: &Path, package_rel: &Path) -> Result<Book> {
         bail!("the EPUB reading order contains no readable XHTML chapters");
     }
 
+    let ncx_id = root
+        .descendants()
+        .find(|node| node.is_element() && node.tag_name().name().eq_ignore_ascii_case("spine"))
+        .and_then(|spine| spine.attribute("toc"));
+    let package_dir = package_rel.parent().unwrap_or(Path::new(""));
+    let guide_toc_href = root
+        .descendants()
+        .find(|node| {
+            node.is_element()
+                && node.tag_name().name().eq_ignore_ascii_case("reference")
+                && (node
+                    .attribute("type")
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("toc"))
+                    || node
+                        .attribute("title")
+                        .is_some_and(|title| is_toc_label(title)))
+        })
+        .and_then(|node| node.attribute("href"));
+    let toc_entries = extract_toc(book_dir, package_rel, &manifest, ncx_id, &chapters);
+    let toc_chapter = guide_toc_href
+        .and_then(|href| resolve_toc_href(package_dir, href, &chapters))
+        .map(|(chapter_index, _)| chapter_index)
+        .or_else(|| {
+            manifest
+                .values()
+                .find(|item| {
+                    item.properties
+                        .split_whitespace()
+                        .any(|property| property.eq_ignore_ascii_case("nav"))
+                })
+                .and_then(|item| {
+                    let nav_rel = normalize_archive_path(package_dir, &decode_url_path(&item.href));
+                    chapters
+                        .iter()
+                        .position(|chapter| chapter.source_path == nav_rel)
+                })
+        })
+        .or_else(|| {
+            toc_entries.as_ref().and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| is_toc_label(&entry.label))
+                    .map(|entry| entry.chapter_index)
+            })
+        })
+        .or_else(|| guess_toc_chapter(book_dir, &chapters));
+
     Ok(Book {
         title,
         chapters,
+        toc_chapter,
         cover: CoverInfo {
             image: cover_image,
             page: cover_page,
         },
     })
+}
+
+fn extract_toc(
+    book_dir: &Path,
+    package_rel: &Path,
+    manifest: &HashMap<String, ManifestItem>,
+    ncx_id: Option<&str>,
+    chapters: &[Chapter],
+) -> Option<Vec<TocEntry>> {
+    let package_dir = package_rel.parent().unwrap_or(Path::new(""));
+    if let Some(item) = manifest.values().find(|item| {
+        item.properties
+            .split_whitespace()
+            .any(|property| property.eq_ignore_ascii_case("nav"))
+    }) {
+        let nav_rel = normalize_archive_path(package_dir, &decode_url_path(&item.href));
+        if !nav_rel.as_os_str().is_empty()
+            && let Some(entries) = parse_nav_toc(book_dir, &nav_rel, chapters)
+        {
+            return Some(entries);
+        }
+    }
+
+    let ncx_item = ncx_id.and_then(|id| manifest.get(id)).or_else(|| {
+        manifest.values().find(|item| {
+            item.media_type
+                .eq_ignore_ascii_case("application/x-dtbncx+xml")
+        })
+    })?;
+    let ncx_rel = normalize_archive_path(package_dir, &decode_url_path(&ncx_item.href));
+    parse_ncx_toc(book_dir, &ncx_rel, chapters)
+}
+
+fn parse_nav_toc(book_dir: &Path, nav_rel: &Path, chapters: &[Chapter]) -> Option<Vec<TocEntry>> {
+    let xml = fs::read_to_string(book_dir.join(nav_rel)).ok()?;
+    let options = ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let document = Document::parse_with_options(&xml, options).ok()?;
+    let nav = document
+        .descendants()
+        .find(|node| {
+            node.is_element()
+                && node.tag_name().name().eq_ignore_ascii_case("nav")
+                && node.attributes().any(|attribute| {
+                    attribute.name().eq_ignore_ascii_case("type")
+                        && attribute
+                            .value()
+                            .split_whitespace()
+                            .any(|kind| kind.eq_ignore_ascii_case("toc"))
+                })
+        })
+        .or_else(|| {
+            document.descendants().find(|node| {
+                node.is_element() && node.tag_name().name().eq_ignore_ascii_case("nav")
+            })
+        })?;
+    let list = nav
+        .children()
+        .find(|node| node.is_element() && node.tag_name().name().eq_ignore_ascii_case("ol"))
+        .or_else(|| {
+            nav.descendants()
+                .find(|node| node.is_element() && node.tag_name().name().eq_ignore_ascii_case("ol"))
+        })?;
+
+    let base_dir = nav_rel.parent().unwrap_or(Path::new(""));
+    let mut entries = Vec::new();
+    collect_nav_list(list, base_dir, chapters, 0, &mut entries);
+    (!entries.is_empty()).then_some(entries)
+}
+
+fn collect_nav_list(
+    list: roxmltree::Node<'_, '_>,
+    base_dir: &Path,
+    chapters: &[Chapter],
+    depth: usize,
+    entries: &mut Vec<TocEntry>,
+) {
+    for item in list
+        .children()
+        .filter(|node| node.is_element() && node.tag_name().name().eq_ignore_ascii_case("li"))
+    {
+        let link = item.children().find(|node| {
+            node.is_element()
+                && (node.tag_name().name().eq_ignore_ascii_case("a")
+                    || node.tag_name().name().eq_ignore_ascii_case("span"))
+        });
+        if let Some(link) = link
+            && let Some(href) = link.attribute("href")
+            && let Some((chapter_index, fragment)) = resolve_toc_href(base_dir, href, chapters)
+        {
+            let label = element_text(link);
+            entries.push(TocEntry {
+                label: if label.is_empty() {
+                    format!("Chapter {}", chapter_index + 1)
+                } else {
+                    label
+                },
+                chapter_index,
+                fragment,
+                depth,
+            });
+        }
+        for nested in item
+            .children()
+            .filter(|node| node.is_element() && node.tag_name().name().eq_ignore_ascii_case("ol"))
+        {
+            collect_nav_list(nested, base_dir, chapters, depth + 1, entries);
+        }
+    }
+}
+
+fn parse_ncx_toc(book_dir: &Path, ncx_rel: &Path, chapters: &[Chapter]) -> Option<Vec<TocEntry>> {
+    let xml = fs::read_to_string(book_dir.join(ncx_rel)).ok()?;
+    let options = ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let document = Document::parse_with_options(&xml, options).ok()?;
+    let nav_map = document
+        .descendants()
+        .find(|node| node.is_element() && node.tag_name().name().eq_ignore_ascii_case("navMap"))?;
+    let base_dir = ncx_rel.parent().unwrap_or(Path::new(""));
+    let mut entries = Vec::new();
+    collect_ncx_points(nav_map, base_dir, chapters, 0, &mut entries);
+    (!entries.is_empty()).then_some(entries)
+}
+
+fn collect_ncx_points(
+    parent: roxmltree::Node<'_, '_>,
+    base_dir: &Path,
+    chapters: &[Chapter],
+    depth: usize,
+    entries: &mut Vec<TocEntry>,
+) {
+    for point in parent
+        .children()
+        .filter(|node| node.is_element() && node.tag_name().name().eq_ignore_ascii_case("navPoint"))
+    {
+        let label = point
+            .children()
+            .find(|node| {
+                node.is_element() && node.tag_name().name().eq_ignore_ascii_case("navLabel")
+            })
+            .map(element_text)
+            .unwrap_or_default();
+        let src = point
+            .children()
+            .find(|node| {
+                node.is_element() && node.tag_name().name().eq_ignore_ascii_case("content")
+            })
+            .and_then(|node| node.attribute("src"));
+        if let Some(src) = src
+            && let Some((chapter_index, fragment)) = resolve_toc_href(base_dir, src, chapters)
+        {
+            entries.push(TocEntry {
+                label: if label.is_empty() {
+                    format!("Chapter {}", chapter_index + 1)
+                } else {
+                    label
+                },
+                chapter_index,
+                fragment,
+                depth,
+            });
+        }
+        collect_ncx_points(point, base_dir, chapters, depth + 1, entries);
+    }
+}
+
+fn resolve_toc_href(
+    base_dir: &Path,
+    href: &str,
+    chapters: &[Chapter],
+) -> Option<(usize, Option<String>)> {
+    let href = href.trim();
+    if href.is_empty() {
+        return None;
+    }
+    let (path_part, fragment) = match href.split_once('#') {
+        Some((path, fragment)) => (path, (!fragment.is_empty()).then(|| fragment.to_string())),
+        None => (href, None),
+    };
+    if path_part.is_empty() {
+        return None;
+    }
+    let target = normalize_archive_path(base_dir, &decode_url_path(path_part));
+    let chapter_index = chapters
+        .iter()
+        .position(|chapter| chapter.source_path == target)?;
+    Some((chapter_index, fragment))
+}
+
+fn element_text(node: roxmltree::Node<'_, '_>) -> String {
+    let mut text = String::new();
+    for descendant in node.descendants() {
+        if descendant.is_text()
+            && let Some(value) = descendant.text()
+        {
+            text.push_str(value);
+        }
+    }
+    collapse_whitespace(&text)
+}
+
+fn collapse_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_toc_label(label: &str) -> bool {
+    let label = collapse_whitespace(&label.to_ascii_lowercase());
+    matches!(label.as_str(), "contents" | "table of contents" | "toc")
+        || label.starts_with("table of contents")
+}
+
+fn guess_toc_chapter(book_dir: &Path, chapters: &[Chapter]) -> Option<usize> {
+    chapters.iter().position(|chapter| {
+        let stem_matches = chapter
+            .source_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| is_toc_label(stem));
+        stem_matches
+            || chapter_title(book_dir, &chapter.source_path)
+                .is_some_and(|title| is_toc_label(&title))
+    })
+}
+
+fn chapter_title(book_dir: &Path, source_path: &Path) -> Option<String> {
+    let bytes = fs::read(book_dir.join(source_path)).ok()?;
+    let html = String::from_utf8_lossy(&bytes);
+    for tag in ["title", "h1", "h2", "h3"] {
+        let Some((_, content_start)) = find_open_tag(&html, tag) else {
+            continue;
+        };
+        let Some(close_start) = find_ci_from(&html, &format!("</{tag}>"), content_start) else {
+            continue;
+        };
+        let inner = &html[content_start..close_start];
+        let text = decode_basic_entities(&strip_tags(inner));
+        let text = collapse_whitespace(&text);
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn strip_tags(value: &str) -> String {
+    let mut result = String::new();
+    let mut in_tag = false;
+    for ch in value.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => {
+                in_tag = false;
+                result.push(' ');
+            }
+            _ if !in_tag => result.push(ch),
+            _ => {}
+        }
+    }
+    result
+}
+
+fn decode_basic_entities(value: &str) -> String {
+    value
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 fn is_image_path(path: &Path) -> bool {
@@ -532,6 +864,32 @@ html[data-newepub-chrome-hidden="true"] #newepub-menubar {
   cursor: pointer;
 }
 #newepub-find-history-popup button:hover { background: rgba(0, 0, 0, 0.07); }
+.newepub-find-history-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+#newepub-find-history-popup .newepub-find-history-item {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+#newepub-find-history-popup .newepub-find-history-delete {
+  display: block;
+  flex: 0 0 auto;
+  width: auto;
+  margin: 0 4px 0 0;
+  padding: 0 7px;
+  color: #9b2c2c;
+  font-size: 11px;
+}
+#newepub-find-history-popup .newepub-find-history-delete:hover {
+  background: rgba(155, 44, 44, 0.12);
+  color: #7a1f1f;
+}
+#newepub-find-history-popup .newepub-find-history-delete.is-confirming {
+  color: #b00020;
+  font-weight: 600;
+}
 #newepub-find-history-empty {
   padding: 8px 12px;
   color: #808080;
@@ -766,9 +1124,9 @@ html[data-newepub-chrome-hidden="true"] #newepub-menubar {
 #newepub-menu-recent-popup {
   top: 64px;
   left: 268px;
-  min-width: 300px;
-  max-width: 420px;
-  max-height: 70vh;
+  min-width: 380px;
+  max-width: 560px;
+  max-height: 80vh;
   overflow-y: auto;
 }
 #newepub-menu-edit-popup { left: 130px; min-width: 210px; }
@@ -793,7 +1151,7 @@ html[data-newepub-chrome-hidden="true"] #newepub-menubar {
   width: 100%;
 }
 #newepub-menu-recent-popup button {
-  height: 25px;
+  height: 32px;
   margin: 0;
   border: 0;
   background: transparent;
@@ -816,9 +1174,9 @@ html[data-newepub-chrome-hidden="true"] #newepub-menubar {
   flex: 0 0 auto;
   width: auto;
   margin: 0 4px 0 0;
-  padding: 0 7px;
+  padding: 0 10px;
   color: #9b2c2c;
-  font-size: 11px;
+  font-size: 12px;
 }
 #newepub-menu-file-popup button:hover,
 #newepub-menu-view-popup button:hover,
@@ -834,11 +1192,11 @@ html[data-newepub-chrome-hidden="true"] #newepub-menubar {
 }
 #newepub-menu-recent-empty {
   display: none;
-  height: 25px;
-  padding: 0 14px;
+  height: 32px;
+  padding: 0 16px;
   color: #777777;
-  font-size: 12px;
-  line-height: 25px;
+  font-size: 13px;
+  line-height: 32px;
   white-space: nowrap;
 }
 .newepub-menu-submenu-arrow {
@@ -862,6 +1220,7 @@ html[data-newepub-chrome-hidden="true"] #newepub-menubar {
   background: rgba(0, 0, 0, 0.16);
 }
 #newepub-menu-dark.is-active,
+#newepub-menu-force-dark.is-active,
 #newepub-menu-fullscreen.is-active { color: #111111; font-weight: 600; }
 .newepub-menu-shortcut {
   margin-left: 28px;
@@ -927,6 +1286,34 @@ html.newepub-dark section[data-newepub-chapter] img,
 html.newepub-dark section[data-newepub-chapter] svg {
   filter: invert(1) hue-rotate(180deg);
 }
+html.newepub-dark.newepub-force-dark-text body[data-newepub-book="true"] section[data-newepub-chapter] {
+  background-color: transparent !important;
+  color: #d8d8d8 !important;
+  filter: none !important;
+}
+html.newepub-dark.newepub-force-dark-text body[data-newepub-book="true"] section[data-newepub-chapter] img,
+html.newepub-dark.newepub-force-dark-text body[data-newepub-book="true"] section[data-newepub-chapter] svg {
+  filter: none !important;
+}
+html.newepub-dark.newepub-force-dark-text body[data-newepub-book="true"] section[data-newepub-chapter] * {
+  background-color: transparent !important;
+  border-color: #666666 !important;
+  color: #d8d8d8 !important;
+}
+html.newepub-dark.newepub-force-dark-text body[data-newepub-book="true"] section[data-newepub-chapter] a {
+  color: #f0f0f0 !important;
+}
+html.newepub-dark.newepub-force-dark-text body[data-newepub-book="true"] section[data-newepub-chapter] pre,
+html.newepub-dark.newepub-force-dark-text body[data-newepub-book="true"] section[data-newepub-chapter] code,
+html.newepub-dark.newepub-force-dark-text body[data-newepub-book="true"] section[data-newepub-chapter] blockquote,
+html.newepub-dark.newepub-force-dark-text body[data-newepub-book="true"] section[data-newepub-chapter] table,
+html.newepub-dark.newepub-force-dark-text body[data-newepub-book="true"] section[data-newepub-chapter] th,
+html.newepub-dark.newepub-force-dark-text body[data-newepub-book="true"] section[data-newepub-chapter] td {
+  background-color: #262626 !important;
+}
+html.newepub-dark.newepub-force-dark-text body[data-newepub-book="true"] section[data-newepub-chapter] svg text {
+  fill: #d8d8d8 !important;
+}
 html.newepub-dark #newepub-menubar {
   border-bottom-color: rgba(0, 0, 0, 0.8);
   background: #2d2d2d;
@@ -965,6 +1352,7 @@ html.newepub-dark #newepub-menu-recent-popup .newepub-recent-delete.is-confirmin
 }
 html.newepub-dark #newepub-menu-recent-empty { color: #a0a0a0; }
 html.newepub-dark #newepub-menu-dark.is-active,
+html.newepub-dark #newepub-menu-force-dark.is-active,
 html.newepub-dark #newepub-menu-fullscreen.is-active { color: #ffffff; }
 html.newepub-dark .newepub-menu-shortcut { color: #a0a0a0; }
 html.newepub-dark .newepub-menu-submenu-arrow { color: #a0a0a0; }
@@ -990,6 +1378,14 @@ html.newepub-dark #newepub-find-history-popup {
 }
 html.newepub-dark #newepub-find-history-popup button { color: #e6e6e6; }
 html.newepub-dark #newepub-find-history-popup button:hover { background: rgba(255, 255, 255, 0.1); }
+html.newepub-dark #newepub-find-history-popup .newepub-find-history-delete { color: #ff9b9b; }
+html.newepub-dark #newepub-find-history-popup .newepub-find-history-delete:hover {
+  background: rgba(255, 100, 100, 0.16);
+  color: #ffc0c0;
+}
+html.newepub-dark #newepub-find-history-popup .newepub-find-history-delete.is-confirming {
+  color: #ffd0d0;
+}
 html.newepub-dark #newepub-find-history-empty { color: #9c9c9c; }
 html.newepub-dark #newepub-selection-menu {
   border-color: rgba(255, 255, 255, 0.16);
@@ -1074,7 +1470,6 @@ const SCROLLBAR_HTML: &str = concat!(
     r#"<div id="newepub-find-history-popup" role="menu" aria-label="Recent searches"></div>"#,
     r#"<div id="newepub-selection-menu" role="menu" aria-label="Text selection">"#,
     r#"<button id="newepub-selection-copy" type="button" role="menuitem">Copy</button>"#,
-    r#"<button id="newepub-selection-find" type="button" role="menuitem">Find this text</button>"#,
     r#"</div>"#,
     r#"<div id="newepub-note-popover" role="dialog" aria-label="Footnote">"#,
     r#"<div id="newepub-note-header"><span>Note</span><span id="newepub-note-actions">"#,
@@ -1177,13 +1572,19 @@ pub fn write_single_page(book_dir: &Path, book: &Book) -> Result<PathBuf> {
         r#"<button id="newepub-menu-line-size" type="button" role="menuitem"><span>Line size…</span></button>"#,
         r#"<span class="newepub-menu-sep" aria-hidden="true"></span>"#,
         r#"<button id="newepub-menu-dark" type="button" role="menuitemcheckbox" aria-checked="false"><span id="newepub-menu-dark-label">Dark mode</span><span class="newepub-menu-shortcut">Ctrl+Shift+D</span></button>"#,
+        r#"<button id="newepub-menu-force-dark" type="button" role="menuitemcheckbox" aria-checked="false"><span id="newepub-menu-force-dark-label">Force dark text</span></button>"#,
         r#"<span class="newepub-menu-sep" aria-hidden="true"></span>"#,
         r#"<button id="newepub-menu-zoom-in" type="button" role="menuitem"><span>Zoom in</span><span class="newepub-menu-shortcut">Ctrl++</span></button>"#,
         r#"<button id="newepub-menu-zoom-out" type="button" role="menuitem"><span>Zoom out</span><span class="newepub-menu-shortcut">Ctrl+-</span></button>"#,
         r#"<button id="newepub-menu-zoom-reset" type="button" role="menuitem"><span>Actual size</span><span class="newepub-menu-shortcut">Ctrl+0</span></button>"#,
         r#"</div>"#,
-        r#"</div>"#
+        r#"<span class="newepub-menu-vsep" aria-hidden="true"></span>"#,
+        r#"<button id="newepub-menu-toc" type="button" role="menuitem" title="Go to table of contents" aria-label="Table of contents""#
     ));
+    if book.toc_chapter.is_none() {
+        menu_html.push_str(" disabled");
+    }
+    menu_html.push_str(">Contents</button></div>");
     let page = format!(
         "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n{CSP_META}\n<title>{title}</title>\n{merged_head}\n<style data-newepub-reader-base=\"true\">{READER_BASE_CSS}</style>\n</head>\n<body data-newepub-book=\"true\">\n{merged_body}\n{menu_html}\n{SCROLLBAR_HTML}\n</body>\n</html>\n",
         title = escape_html(&book.title),
@@ -1280,14 +1681,30 @@ fn chapter_section_open(index: usize, body_open: &str, is_cover_chapter: bool) -
 
 /// Remove active content, make resource URLs absolute, and split a chapter
 /// into its head content and body content.
+static EMPTY_TITLE_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)<title\b([^>]*?)\s*/>"#).expect("valid title-tag regex"));
+
+/// XHTML allows `<title/>`, but an HTML parser treats it as an unclosed
+/// `<title>` start tag and hides the rest of the document inside it.
+fn normalize_empty_title_tags(source: &str) -> std::borrow::Cow<'_, str> {
+    if !source.contains("/>") {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    EMPTY_TITLE_TAG_RE.replace_all(source, |caps: &Captures<'_>| {
+        let attributes = caps.get(1).map(|value| value.as_str()).unwrap_or("");
+        format!("<title{attributes}></title>")
+    })
+}
+
 fn prepare_chapter_html(
     source: &str,
     base_url: &Url,
     mut cover: Option<CoverContext>,
 ) -> Result<PreparedChapter> {
     let base = base_url.clone();
+    let source = normalize_empty_title_tags(source);
     let rewritten = rewrite_str(
-        source,
+        &source,
         RewriteStrSettings::new()
             .append_element_content_handler(element!(
                 "script, iframe, frame, frameset, applet, meta[http-equiv=\"refresh\" i]",
@@ -1848,7 +2265,7 @@ mod tests {
         assert!(page.contains("<svg viewBox=\"0 0 16 16\""));
         assert!(page.contains("id=\"newepub-selection-menu\""));
         assert!(page.contains("id=\"newepub-selection-copy\""));
-        assert!(page.contains("id=\"newepub-selection-find\""));
+        assert!(!page.contains("id=\"newepub-selection-find\""));
         assert!(page.contains("id=\"newepub-note-popover\""));
         assert!(page.contains("id=\"newepub-note-back\""));
         assert!(page.contains("id=\"newepub-menubar\""));
@@ -1873,12 +2290,17 @@ mod tests {
         assert!(page.contains("id=\"newepub-line-size-dialog\""));
         assert!(page.contains("id=\"newepub-line-size-input\""));
         assert!(page.contains("id=\"newepub-menu-dark\""));
+        assert!(page.contains("id=\"newepub-menu-force-dark\""));
+        assert!(page.contains("id=\"newepub-menu-force-dark-label\""));
+        assert!(page.contains("newepub-force-dark-text"));
+        assert!(page.contains("filter: invert(1) hue-rotate(180deg);"));
         assert!(page.contains("id=\"newepub-menu-zoom-in\""));
         assert!(page.contains("id=\"newepub-menu-zoom-out\""));
         assert!(page.contains("id=\"newepub-menu-zoom-reset\""));
         assert!(page.contains("id=\"newepub-menu-find\""));
         assert!(page.contains("id=\"newepub-history-back\""));
         assert!(page.contains("id=\"newepub-history-forward\""));
+        assert!(page.contains("id=\"newepub-menu-toc\""));
         assert!(page.contains("Ctrl+Shift+D"));
         assert!(!page.contains("border-radius"));
         let body = page.split("<body").nth(1).unwrap();
@@ -1898,5 +2320,51 @@ mod tests {
         );
         assert!(page.contains("section[data-newepub-chapter]"));
         assert!(!page.contains("max-width: 66ch"));
+    }
+
+    #[test]
+    fn forced_dark_text_overrides_explicit_black_book_text() {
+        use blitz_dom::DocumentConfig;
+        use blitz_html::HtmlDocument;
+
+        let html = format!(
+            r##"<!doctype html><html class="newepub-dark newepub-force-dark-text"><head><style>
+                p.book-text {{ color: rgb(0, 0, 0); background-color: rgb(255, 255, 255); }}
+            </style><style>{READER_BASE_CSS}</style></head>
+            <body data-newepub-book="true"><section data-newepub-chapter="0">
+                <p id="black" class="book-text">Black text</p>
+                <a id="link" href="#">TOC link</a>
+            </section></body></html>"##,
+        );
+        let mut doc = HtmlDocument::from_html(
+            &html,
+            DocumentConfig {
+                ua_stylesheets: vec![blitz_dom::UserAgentStylesheet::default_sheet()],
+                ..Default::default()
+            },
+        );
+        doc.resolve_at_time_origin();
+        let black = doc.get_element_by_id("black").unwrap();
+        let color = doc.resolved_style_value(black, "color");
+        let background = doc.resolved_style_value(black, "background-color");
+        assert_ne!(color, "rgb(0, 0, 0)");
+        assert_ne!(background, "rgb(255, 255, 255)");
+        let link = doc.get_element_by_id("link").unwrap();
+        assert_ne!(doc.resolved_style_value(link, "color"), "rgb(0, 0, 0)");
+    }
+
+    #[test]
+    fn self_closing_title_does_not_swallow_the_chapter() {
+        let base = Url::parse("file:///tmp/book/OEBPS/Text/chapter.xhtml").unwrap();
+        let source = r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title/>
+<link rel="stylesheet" href="../Styles/style.css"/></head><body><p>Visible text</p></body></html>"#;
+        let prepared = prepare_chapter_html(source, &base, None).unwrap();
+        assert!(prepared.head.contains("<title></title>"));
+        assert!(
+            prepared
+                .head
+                .contains("href=\"file:///tmp/book/OEBPS/Styles/style.css\"")
+        );
+        assert!(prepared.body.contains("Visible text"));
     }
 }
