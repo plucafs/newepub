@@ -1,7 +1,6 @@
 //! Per-book reading positions persisted under the user's state directory.
 
 use std::collections::BTreeMap;
-use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -82,19 +81,7 @@ impl PositionStore {
 }
 
 fn positions_path() -> PathBuf {
-    if let Some(state_home) = env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(state_home)
-            .join("newepub")
-            .join("positions.json");
-    }
-    if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("newepub")
-            .join("positions.json");
-    }
-    env::temp_dir().join("newepub-positions.json")
+    crate::platform::positions_path()
 }
 
 #[cfg(test)]

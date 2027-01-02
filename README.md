@@ -1,6 +1,6 @@
 # newepub
 
-A simple EPUB reader for Linu. For readers who want to open a epub, see its correct formatting, and return to the same scroll position later.
+A simple EPUB reader for Linux and Windows. For readers who want to open a epub, see its correct formatting, and return to the same scroll position later.
 
 ## Features
 
@@ -16,6 +16,12 @@ A simple EPUB reader for Linu. For readers who want to open a epub, see its corr
 ## Download
 
 [Latest release](https://github.com/plucafs/newepub/releases)
+
+### Windows
+
+Run `Newepub-<version>-windows-x64-setup.exe` to install Newepub for the current user. The installer adds Start Menu and optional desktop shortcuts and registers Newepub for `.epub` files. A portable `newepub-<version>-windows-x64.zip` is also available.
+
+### Linux
 
 Install the AppImage and register Newepub as the default EPUB reader:
 
@@ -33,6 +39,12 @@ cargo run --release -- samples/lantern.epub
 cargo fmt --check
 cargo test
 cargo clippy --all-targets
+```
+
+On Windows, build the release executable, portable ZIP, and installer (requires Inno Setup 6):
+
+```powershell
+./scripts/build-windows.ps1
 ```
 
 ## Credits

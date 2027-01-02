@@ -146,10 +146,24 @@ fn spawn_book_loader(
 }
 
 fn window_attributes(title: &str) -> WindowAttributes {
-    WindowAttributes::default()
+    let attributes = WindowAttributes::default()
         .with_title(title)
         .with_surface_size(LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT))
-        .with_min_surface_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT))
+        .with_min_surface_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
+    #[cfg(windows)]
+    let attributes = attributes.with_window_icon(window_icon());
+    attributes
+}
+
+#[cfg(windows)]
+fn window_icon() -> Option<winit::icon::Icon> {
+    let image = image::load_from_memory(include_bytes!("../../data/newepub.png"))
+        .ok()?
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    winit::icon::RgbaIcon::new(image.into_raw(), width, height)
+        .ok()
+        .map(Into::into)
 }
 
 fn static_document(html: &str) -> HtmlDocument {
@@ -683,10 +697,7 @@ fn external_browser_url(url: &Url) -> Option<String> {
 }
 
 fn open_in_browser(target: &str) {
-    if Command::new("xdg-open").arg(target).spawn().is_ok() {
-        return;
-    }
-    if Command::new("gio").args(["open", target]).spawn().is_ok() {
+    if crate::platform::open_url(target) {
         return;
     }
     eprintln!("newepub: could not open external link in browser: {target}");

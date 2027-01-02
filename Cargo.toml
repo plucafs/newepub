@@ -1,8 +1,8 @@
 [package]
 name = "newepub"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
-description = "A fast, style-faithful native EPUB reader for Linux"
+description = "A fast, style-faithful native EPUB reader for Linux and Windows"
 license = "MIT"
 repository = "https://github.com/plucafs/newepub"
 
@@ -17,6 +17,7 @@ blitz-shell = { version = "=0.3.0-beta.8", default-features = false, features = 
 blitz-traits = { version = "=0.3.0-beta.8", default-features = false }
 unicode-segmentation = "1"
 data-url = "0.3"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 lol_html = "3.0.3"
 percent-encoding = "2"
 regex = "1"
@@ -28,6 +29,12 @@ tempfile = "3"
 url = "2"
 winit = "=0.31.0-beta.5"
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies]
+open = "5"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [package.metadata.appimage]
 desktop_entry = "data/newepub.desktop"

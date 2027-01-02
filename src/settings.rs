@@ -1,6 +1,5 @@
 //! Global reader preferences persisted under the user's config directory.
 
-use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -284,18 +283,7 @@ fn sanitize_recent_books(books: Vec<String>) -> Vec<String> {
 }
 
 fn settings_path() -> PathBuf {
-    if let Some(config_home) = env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(config_home)
-            .join("newepub")
-            .join("settings.json");
-    }
-    if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(home)
-            .join(".config")
-            .join("newepub")
-            .join("settings.json");
-    }
-    env::temp_dir().join("newepub-settings.json")
+    crate::platform::settings_path()
 }
 
 #[cfg(test)]
